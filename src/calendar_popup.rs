@@ -1,13 +1,11 @@
 use std::ffi::c_void;
 
-use cpui::{Date, Key, Options, Rect, Style, Ui, Window};
-
-use crate::theme;
+use cpui::{Date, Key, Options, Rect, Style, Ui, Window, t};
 
 /// The calendar gets its own small borderless window, so it can extend below the main window
 /// instead of forcing the main layout to reserve a large empty area.
-pub const WIDTH: f32 = 264.0;
-pub const HEIGHT: f32 = 316.0;
+pub const WIDTH: f32 = 252.0;
+pub const HEIGHT: f32 = 300.0;
 
 pub fn window() -> Window {
     Window::named("calendar-popup")
@@ -27,7 +25,7 @@ pub fn open(ui: &mut Ui<'_>, anchor: Rect) {
         x = x.clamp(area.x, (area.right() - WIDTH).max(area.x));
     }
 
-    let options = Options::new("选择日期")
+    let options = Options::new(t!("calendar-title").to_string())
         .size(WIDTH, HEIGHT)
         .position(x, y)
         .resizable(false)
@@ -39,24 +37,14 @@ pub fn open(ui: &mut Ui<'_>, anchor: Rect) {
 
 /// Draws the popup's CPUI calendar. Choosing a date or pressing Escape closes the popup.
 pub fn show(ui: &mut Ui<'_>, date: &mut Option<Date>) {
-    let theme = ui.theme();
+    ui.set_title(t!("calendar-title"));
     let mut changed = false;
 
-    ui.container(Style::column().w_fill().h_fill().p(8))
+    // No panel fill, border, rounding or shadow: the popup is just CPUI's calendar on the
+    // window's plain background, matching the main area's background-free treatment.
+    ui.container(Style::column().w_fill().h_fill().p(12))
         .children(|ui| {
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .h_fill()
-                    .p(12)
-                    .rounded(12)
-                    .bg(theme::POPUP)
-                    .border(1, theme.border)
-                    .shadow(16, 5, theme.shadow),
-            )
-            .children(|ui| {
-                changed = ui.calendar(date).changed();
-            });
+            changed = ui.calendar(date).changed();
         });
 
     if changed || ui.key_pressed(Key::Escape) {

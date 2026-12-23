@@ -3,7 +3,10 @@ use cpui::{Color, Theme};
 pub const DIVIDER: Color = Color::hex(0x232d40);
 pub const ACCENT: Color = Color::hex(0x7c6cff);
 pub const ACCENT_FOREGROUND: Color = Color::hex(0xffffff);
-pub const POPUP: Color = Color::hex(0x141a25);
+/// Frame around the main window: a deep indigo around the sides and bottom.
+pub const WINDOW_FRAME: Color = Color::hex(0x5853c7);
+/// Soft drop shadow so the compact window lifts off a busy desktop.
+pub const WINDOW_SHADOW: Color = Color::hex(0x000000).alpha(0.58);
 
 pub fn app_theme() -> Theme {
     let mut theme = Theme::dark()
@@ -22,7 +25,9 @@ pub fn app_theme() -> Theme {
     theme.accent_hover = Color::hex(0x9285ff);
     theme.accent_active = Color::hex(0x6758ef);
     theme.accent_foreground = ACCENT_FOREGROUND;
-    theme.ring = ACCENT.alpha(0.34);
+    // CPUI uses this only for focus rings. Keep the focused border colour change, but remove
+    // the surrounding halo from every control.
+    theme.ring = ACCENT.alpha(0.0);
     theme.selection = ACCENT.alpha(0.4);
     theme.font_size_sm = 13.0;
     theme.radius_sm = 5.0;

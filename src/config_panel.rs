@@ -1,7 +1,32 @@
-use cpui::{FileDialog, IconName, Response, Style, Ui};
+use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
 use crate::config::{ClickConfig, HOTKEYS, SCRIPT_MODES, TargetField};
+
+/// Horizontal gap between controls in a row.
+const COLUMN_GAP: f32 = 8.0;
+/// Shared first-column width. The date button needs the most room, so it sets the width of
+/// the interval field and hotkey select too.
+const FIRST_COLUMN_WIDTH: f32 = 108.0;
+/// Shared second-column width: the script-mode select, the whole time picker (field plus its
+/// two stepper buttons) and the start button all align to it.
+const SECOND_COLUMN_WIDTH: f32 = 144.0;
+/// The two 28px icon-only stepper buttons and their two 4px gaps, added by CPUI after a time field.
+const TIME_STEPPERS_WIDTH: f32 = 64.0;
+const TIME_FIELD_WIDTH: f32 = SECOND_COLUMN_WIDTH - TIME_STEPPERS_WIDTH;
+/// Slot for the first checkbox. English `Random jitter` is the wider label (~108px with its
+/// box and gap); fixing the slot at 110px keeps the second checkbox at one x position in both
+/// languages.
+const RANDOM_JITTER_WIDTH: f32 = 110.0;
+/// Fixed label-column width shared by both languages and every script mode. The widest
+/// label in either language is English's `Interval-ms` (71.5px, rounded up to 72px).
+/// Labels are drawn as plain left-aligned text in fixed-width containers, so changing the
+/// language only changes the text, never the layout.
+const LABEL_COLUMN_WIDTH: f32 = 72.0;
+/// Gap between a label column and its controls.
+const LABEL_GAP: f32 = 12.0;
+/// Vertical gap between form rows.
+const FORM_ROW_GAP: f32 = 12.0;
 
 /// The click-task configuration form. It has no card background of its own; only the title bar
 /// divider in `main` separates the form from the window header.
@@ -36,98 +61,152 @@ impl ConfigPanel {
         )
         .children(|ui| {
             let target_field = config.target_field();
-            let target_label = config.target_label();
+            let target_label_key = config.target_label_key();
+            let script_modes: Vec<_> = SCRIPT_MODES
+                .into_iter()
+                .map(|mode| (mode, t!(mode.label_key())))
+                .collect();
 
-            ui.form().children(|ui| {
-                // 1. Interval + script mode (the select has no separate label).
-                ui.field("间隔 (毫秒/ms)").children(|ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text_input(&mut config.interval)
-                            .small()
-                            .w(146)
-                            .icon(IconName::Timer);
-                        ui.select(&mut config.script_mode, SCRIPT_MODES)
-                            .small()
-                            .w_fill();
+            ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
+                .children(|ui| {
+                    // 1. Interval + script mode (the select has no separate label).
+                    form_row(ui, t!("interval"), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .gap(COLUMN_GAP)
+                            .items_center()
+                            .children(|ui| {
+                                ui.number_input(&mut config.interval, 1..=3_600_000)
+                                    .small()
+                                    .no_steppers()
+                                    .w(FIRST_COLUMN_WIDTH)
+                                    .aria_label(t!("interval"));
+                                ui.select(&mut config.script_mode, &script_modes)
+                                    .small()
+                                    .w(SECOND_COLUMN_WIDTH);
+                            });
                     });
-                });
 
-                // 2. Trigger date and time. The date opens CPUI's calendar in its own popup
-                // window so it can extend below the compact main window; time stays CPUI's
-                // 12-hour time_input.
-                ui.field("定时触发 (Trigger)").children(|ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        let date_label = config
-                            .trigger_date
-                            .map_or_else(|| "选择日期…".to_owned(), |date| date.to_string());
-                        let date_button = field_button(ui, &date_label, IconName::Calendar, None);
-                        if date_button.clicked() {
-                            calendar_popup::open(ui, date_button.rect());
+                    // 2. Trigger date and time. The date opens CPUI's calendar in its own popup
+                    // window so it can extend below the compact main window; time stays CPUI's
+                    // 12-hour time_input.
+                    form_row(ui, t!("trigger"), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .gap(COLUMN_GAP)
+                            .items_center()
+                            .children(|ui| {
+                                let date_label = config.trigger_date.map_or_else(
+                                    || t!("pick-date").to_string(),
+                                    |date| date.to_string(),
+                                );
+                                let date_button = field_button(
+                                    ui,
+                                    &date_label,
+                                    IconName::Calendar,
+                                    None,
+                                    FIRST_COLUMN_WIDTH,
+                                );
+                                if date_button.clicked() {
+                                    calendar_popup::open(ui, date_button.rect());
+                                }
+                                ui.time_input(&mut config.trigger_time)
+                                    .small()
+                                    .w(TIME_FIELD_WIDTH)
+                                    .aria_label(t!("trigger"));
+                            });
+                    });
+
+                    // 3. Count, or a path picker for the modes that need a file.
+                    form_row(ui, t!(target_label_key), |ui| match target_field {
+                        TargetField::Count => {
+                            ui.number_input(&mut config.click_count, 1..=1_000_000)
+                                .small()
+                                .no_steppers()
+                                .w_fill()
+                                .aria_label(t!(target_label_key));
                         }
-                        ui.time_input(&mut config.trigger_time).small().w(120);
-                        ui.text("UTC")
-                            .text_size(12)
-                            .font_medium()
-                            .text_color(theme.muted_foreground);
+                        TargetField::ProgramPath => {
+                            file_picker(ui, &config.program_path, &PROGRAM_FILE)
+                        }
+                        TargetField::ScriptFile => {
+                            file_picker(ui, &config.script_file, &SCRIPT_FILE)
+                        }
+                    });
+
+                    // 4. Hotkey + start button. The label follows the select immediately.
+                    form_row(ui, t!("hotkey"), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .gap(COLUMN_GAP)
+                            .items_center()
+                            .children(|ui| {
+                                ui.select(&mut config.hotkey, HOTKEYS)
+                                    .small()
+                                    .w(FIRST_COLUMN_WIDTH)
+                                    .aria_label(t!("hotkey"));
+                                ui.button(config.start_button_label())
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .w(SECOND_COLUMN_WIDTH);
+                            });
                     });
                 });
-
-                // 3. Count, or a path picker for the modes that need a file.
-                ui.field(target_label).children(|ui| match target_field {
-                    TargetField::Count => {
-                        ui.number_input(&mut config.click_count, 1..=1_000_000)
-                            .small()
-                            .no_steppers()
-                            .w_fill();
-                    }
-                    TargetField::ProgramPath => {
-                        file_picker(ui, &config.program_path, &PROGRAM_FILE)
-                    }
-                    TargetField::ScriptFile => file_picker(ui, &config.script_file, &SCRIPT_FILE),
-                });
-
-                // 4. Hotkey + start button. The label follows the select immediately.
-                ui.field("快捷键 (Hotkey)").children(|ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.select(&mut config.hotkey, HOTKEYS).small().w(154);
-                        ui.button(config.start_button_label())
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .w_fill();
-                    });
-                });
-            });
 
             ui.row().gap(18).items_center().children(|ui| {
-                ui.checkbox(&mut config.random_jitter, "随机扰动");
-                ui.checkbox(&mut config.log, "记录日志");
+                ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
+                    .children(|ui| {
+                        ui.checkbox(&mut config.random_jitter, t!("random-jitter"));
+                    });
+                ui.checkbox(&mut config.log, t!("log-actions"));
             });
         });
     }
 }
 
+/// A row with a plain-text label in the shared fixed-width label column and its controls
+/// beside it. This keeps every label aligned without CPUI's auto-sizing form layout.
+fn form_row(ui: &mut Ui<'_>, label: impl std::fmt::Display, children: impl FnOnce(&mut Ui<'_>)) {
+    let theme = ui.theme();
+    ui.row()
+        .w_fill()
+        .gap(LABEL_GAP)
+        .items_center()
+        .children(|ui| {
+            ui.container(Style::row().w(LABEL_COLUMN_WIDTH))
+                .children(|ui| {
+                    ui.text(label)
+                        .text_size(theme.font_size)
+                        .font_medium()
+                        .text_color(theme.foreground);
+                });
+            ui.container(Style::column().w_fill().gap(theme.spacing * 0.75))
+                .children(children);
+        });
+}
+
 struct FilePickerSpec {
     dialog_key: &'static str,
-    dialog_title: &'static str,
-    empty_label: &'static str,
-    filter_name: &'static str,
+    dialog_title_key: &'static str,
+    empty_label_key: &'static str,
+    filter_name_key: &'static str,
     extensions: &'static [&'static str],
 }
 
 const PROGRAM_FILE: FilePickerSpec = FilePickerSpec {
     dialog_key: "program-path-dialog",
-    dialog_title: "选择要启动的程序",
-    empty_label: "选择程序…",
-    filter_name: "可执行文件",
+    dialog_title_key: "choose-program-title",
+    empty_label_key: "choose-program",
+    filter_name_key: "executable-files",
     extensions: &["exe", "bat", "cmd", "com", "lnk"],
 };
 
 const SCRIPT_FILE: FilePickerSpec = FilePickerSpec {
     dialog_key: "script-file-dialog",
-    dialog_title: "选择脚本文件",
-    empty_label: "选择脚本文件…",
-    filter_name: "MouseClickTool 脚本",
+    dialog_title_key: "choose-script-title",
+    empty_label_key: "choose-script",
+    filter_name_key: "mouseclicktool-scripts",
     extensions: &["msck"],
 };
 
@@ -135,32 +214,38 @@ const SCRIPT_FILE: FilePickerSpec = FilePickerSpec {
 /// clicked; there is no separate path text box in the row.
 fn file_picker(ui: &mut Ui<'_>, value: &str, spec: &FilePickerSpec) {
     let label = if value.is_empty() {
-        spec.empty_label.to_owned()
+        t!(spec.empty_label_key).to_string()
     } else {
         short_path(value)
     };
     let tooltip = (!value.is_empty()).then_some(value);
-    let response = field_button(ui, &label, IconName::FolderOpen, tooltip);
+    let response = field_button(ui, &label, IconName::FolderOpen, tooltip, Sizing::FILL);
     if response.clicked() {
         let dialog = FileDialog::open_file()
-            .title(spec.dialog_title)
-            .filter(spec.filter_name, spec.extensions)
-            .filter("所有文件", &["*"]);
+            .title(t!(spec.dialog_title_key).to_string())
+            .filter(t!(spec.filter_name_key).to_string(), spec.extensions)
+            .filter(t!("all-files").to_string(), &["*"]);
         ui.show_file_dialog(spec.dialog_key, dialog);
     }
 }
 
-/// An outlined, full-width field button whose content is aligned to the start. A transparent
+/// An outlined field button whose content is aligned to the start. A transparent
 /// foreground layer provides the left-aligned icon and label; the real CPUI button underneath
 /// owns hover, focus, keyboard activation and the click.
-fn field_button(ui: &mut Ui<'_>, label: &str, icon: IconName, tooltip: Option<&str>) -> Response {
+fn field_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: IconName,
+    tooltip: Option<&str>,
+    width: impl Into<Sizing>,
+) -> Response {
     let theme = ui.theme();
     let horizontal_padding = theme.spacing * 1.25;
     let icon_gap = theme.spacing * 0.75;
     let icon_size = theme.font_size_sm + 2.0;
 
     ui.stack()
-        .w_fill()
+        .w(width)
         .h(theme.control_height_sm)
         .children(|ui| {
             let button = ui.button("").small().outline().w_fill().aria_label(label);

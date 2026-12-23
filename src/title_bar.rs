@@ -1,8 +1,12 @@
-use cpui::{IconName, Style, Theme, Ui};
+use cpui::{IconName, Style, Theme, Ui, t};
 
+use crate::i18n;
 use crate::theme;
 
-/// A compact, app-drawn title bar with minimize and close only.
+/// The language switch always reserves room for its wider label, `English`.
+const LANGUAGE_SWITCH_WIDTH: f32 = 62.0;
+
+/// A compact, app-drawn title bar with the language switch, minimize and close.
 ///
 /// Dragging is implemented on the title area itself instead of `Container::drag_window`, so a
 /// double click does not maximize the window.
@@ -50,24 +54,36 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme) {
 
         ui.row().gap(2).items_center().children(|ui| {
             if ui
-                .button("最小化")
+                .button(i18n::switch_label())
+                .ghost()
+                .small()
+                .w(LANGUAGE_SWITCH_WIDTH)
+                .tooltip(t!("switch-language"))
+                .clicked()
+            {
+                ui.set_language(i18n::other_language());
+                ui.set_title(t!("app-title"));
+            }
+
+            if ui
+                .button(t!("minimize"))
                 .icon(IconName::Minus)
                 .ghost()
                 .small()
                 .icon_only()
-                .tooltip("最小化")
+                .tooltip(t!("minimize"))
                 .clicked()
             {
                 ui.minimize_window();
             }
 
             if ui
-                .button("关闭")
+                .button(t!("close"))
                 .icon(IconName::Close)
                 .ghost()
                 .small()
                 .icon_only()
-                .tooltip("关闭")
+                .tooltip(t!("close"))
                 .clicked()
             {
                 ui.request_close();

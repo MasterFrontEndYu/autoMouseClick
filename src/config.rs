@@ -1,4 +1,4 @@
-use cpui::{Date, Time};
+use cpui::{Date, Time, t};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptMode {
@@ -12,15 +12,31 @@ pub enum ScriptMode {
     Custom,
 }
 
-pub const SCRIPT_MODES: &[(ScriptMode, &str)] = &[
-    (ScriptMode::LeftClick, "左键 (Left)"),
-    (ScriptMode::RightClick, "右键 (Right)"),
-    (ScriptMode::LeftHold, "左键长按 (Left Long Press)"),
-    (ScriptMode::RightHold, "右键长按 (Right Long Press)"),
-    (ScriptMode::ScrollUp, "向上滚动 (Scroll Up)"),
-    (ScriptMode::ScrollDown, "向下滚动 (Scroll Down)"),
-    (ScriptMode::LaunchProgram, "启动程序 (Launch Program)"),
-    (ScriptMode::Custom, "自定义脚本 (Custom Script)"),
+impl ScriptMode {
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::LeftClick => "mode-left-click",
+            Self::RightClick => "mode-right-click",
+            Self::LeftHold => "mode-left-hold",
+            Self::RightHold => "mode-right-hold",
+            Self::ScrollUp => "mode-scroll-up",
+            Self::ScrollDown => "mode-scroll-down",
+            Self::LaunchProgram => "mode-launch-program",
+            Self::Custom => "mode-custom",
+        }
+    }
+}
+
+/// Every choice, in the order shown in the script-mode select.
+pub const SCRIPT_MODES: [ScriptMode; 8] = [
+    ScriptMode::LeftClick,
+    ScriptMode::RightClick,
+    ScriptMode::LeftHold,
+    ScriptMode::RightHold,
+    ScriptMode::ScrollUp,
+    ScriptMode::ScrollDown,
+    ScriptMode::LaunchProgram,
+    ScriptMode::Custom,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +104,7 @@ pub const HOTKEYS: &[(Hotkey, &str)] = &[
 
 /// The values shown in the configuration panel.
 pub struct ClickConfig {
-    pub interval: String,
+    pub interval: u32,
     pub script_mode: ScriptMode,
     pub trigger_date: Option<Date>,
     pub trigger_time: Option<Time>,
@@ -110,29 +126,29 @@ impl ClickConfig {
         }
     }
 
-    pub const fn target_label(&self) -> &'static str {
+    pub const fn target_label_key(&self) -> &'static str {
         match self.target_field() {
-            TargetField::Count => "点击次数 (Count)",
-            TargetField::ProgramPath => "程序路径 (Path)",
-            TargetField::ScriptFile => "脚本文件 (File)",
+            TargetField::Count => "click-count",
+            TargetField::ProgramPath => "program-path",
+            TargetField::ScriptFile => "script-file",
         }
     }
 
     pub fn start_button_label(&self) -> String {
-        format!("开始 ({})", self.hotkey.label())
+        t!("start", hotkey = self.hotkey.label()).to_string()
     }
 }
 
 impl Default for ClickConfig {
     fn default() -> Self {
         Self {
-            interval: "50".to_owned(),
+            interval: 500,
             script_mode: ScriptMode::LeftClick,
             trigger_date: Date::new(2026, 12, 24),
             trigger_time: Time::new(4, 57),
             click_count: 1000,
             program_path: String::new(),
-            script_file: r"E:\SuCai\script\kinden rush.msck".to_owned(),
+            script_file: String::new(),
             hotkey: Hotkey::F1,
             random_jitter: true,
             log: false,
@@ -143,12 +159,15 @@ impl Default for ClickConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static LANGUAGE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn defaults_match_the_mockup() {
         let config = ClickConfig::default();
 
-        assert_eq!(config.interval, "50");
+        assert_eq!(config.interval, 500);
         assert_eq!(config.script_mode, ScriptMode::LeftClick);
         assert_eq!(config.trigger_date, Date::new(2026, 12, 24));
         assert_eq!(config.trigger_time, Time::new(4, 57));
@@ -156,17 +175,26 @@ mod tests {
         assert_eq!(config.hotkey, Hotkey::F1);
         assert!(config.random_jitter);
         assert!(!config.log);
+        assert!(config.program_path.is_empty());
+        assert!(config.script_file.is_empty());
         assert_eq!(config.target_field(), TargetField::Count);
-        assert_eq!(config.target_label(), "点击次数 (Count)");
+        assert_eq!(config.target_label_key(), "click-count");
     }
 
     #[test]
     fn start_button_follows_the_selected_hotkey() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::translations().install();
+
         let mut config = ClickConfig::default();
+        assert!(cpui::i18n::set_language("zh-CN"));
         assert_eq!(config.start_button_label(), "开始 (F1)");
 
         config.hotkey = Hotkey::F2;
         assert_eq!(config.start_button_label(), "开始 (F2)");
+
+        assert!(cpui::i18n::set_language("en-US"));
+        assert_eq!(config.start_button_label(), "Start (F2)");
     }
 
     #[test]
@@ -176,20 +204,20 @@ mod tests {
             ..ClickConfig::default()
         };
         assert_eq!(launch.target_field(), TargetField::ProgramPath);
-        assert_eq!(launch.target_label(), "程序路径 (Path)");
+        assert_eq!(launch.target_label_key(), "program-path");
 
         let custom = ClickConfig {
             script_mode: ScriptMode::Custom,
             ..ClickConfig::default()
         };
         assert_eq!(custom.target_field(), TargetField::ScriptFile);
-        assert_eq!(custom.target_label(), "脚本文件 (File)");
+        assert_eq!(custom.target_label_key(), "script-file");
 
         let right_click = ClickConfig {
             script_mode: ScriptMode::RightClick,
             ..ClickConfig::default()
         };
         assert_eq!(right_click.target_field(), TargetField::Count);
-        assert_eq!(right_click.target_label(), "点击次数 (Count)");
+        assert_eq!(right_click.target_label_key(), "click-count");
     }
 }
