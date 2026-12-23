@@ -9,6 +9,7 @@ script-file = Script file
 random-jitter = Random jitter
 log-actions = Log actions
 start = Start ({ $hotkey })
+stop = Stop ({ $hotkey })
 
 mode-left-click = Left click
 mode-right-click = Right click

@@ -9,6 +9,7 @@ script-file = 脚本文件
 random-jitter = 随机扰动
 log-actions = 记录日志
 start = 开始 ({ $hotkey })
+stop = 停止 ({ $hotkey })
 
 mode-left-click = 左键
 mode-right-click = 右键

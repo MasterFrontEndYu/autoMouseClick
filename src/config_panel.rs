@@ -33,8 +33,10 @@ const FORM_ROW_GAP: f32 = 12.0;
 pub struct ConfigPanel;
 
 impl ConfigPanel {
-    pub fn show(ui: &mut Ui<'_>, config: &mut ClickConfig) {
+    /// Draws the form and returns whether its Start/Stop button was clicked this frame.
+    pub fn show(ui: &mut Ui<'_>, config: &mut ClickConfig, running: bool) -> bool {
         let theme = ui.theme();
+        let mut start_clicked = false;
 
         // Consume file-dialog results on the frame the system dialog closes.
         if let Some(path) = ui
@@ -145,11 +147,18 @@ impl ConfigPanel {
                                     .small()
                                     .w(FIRST_COLUMN_WIDTH)
                                     .aria_label(t!("hotkey"));
-                                ui.button(config.start_button_label())
+                                let label = if running {
+                                    config.stop_button_label()
+                                } else {
+                                    config.start_button_label()
+                                };
+                                start_clicked = ui
+                                    .button(label)
                                     .primary()
                                     .small()
                                     .icon(IconName::Play)
-                                    .w(SECOND_COLUMN_WIDTH);
+                                    .w(SECOND_COLUMN_WIDTH)
+                                    .clicked();
                             });
                     });
                 });
@@ -162,6 +171,7 @@ impl ConfigPanel {
                 ui.checkbox(&mut config.log, t!("log-actions"));
             });
         });
+        start_clicked
     }
 }
 

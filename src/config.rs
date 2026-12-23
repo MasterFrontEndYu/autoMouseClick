@@ -137,6 +137,10 @@ impl ClickConfig {
     pub fn start_button_label(&self) -> String {
         t!("start", hotkey = self.hotkey.label()).to_string()
     }
+
+    pub fn stop_button_label(&self) -> String {
+        t!("stop", hotkey = self.hotkey.label()).to_string()
+    }
 }
 
 impl Default for ClickConfig {
@@ -192,9 +196,11 @@ mod tests {
 
         config.hotkey = Hotkey::F2;
         assert_eq!(config.start_button_label(), "开始 (F2)");
+        assert_eq!(config.stop_button_label(), "停止 (F2)");
 
         assert!(cpui::i18n::set_language("en-US"));
         assert_eq!(config.start_button_label(), "Start (F2)");
+        assert_eq!(config.stop_button_label(), "Stop (F2)");
     }
 
     #[test]

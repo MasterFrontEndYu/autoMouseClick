@@ -1,14 +1,21 @@
 mod calendar_popup;
+mod clicker;
 mod config;
 mod config_panel;
+mod hotkey;
 mod i18n;
+mod mouse_input;
 mod theme;
 mod title_bar;
 
-use cpui::{App, Options, Style, TextScale, Ui, t};
+use std::time::Duration;
 
-use crate::config::ClickConfig;
+use cpui::{App, AppControl, Options, Style, TextScale, Ui, Waker, t};
+
+use crate::clicker::Automation;
+use crate::config::{ClickConfig, Hotkey};
 use crate::config_panel::ConfigPanel;
+use crate::hotkey::HotkeyService;
 
 /// The content area: the smallest size that fits the shared control grid and the widest label
 /// in either language. It stays fixed when the interface language changes.
@@ -34,6 +41,44 @@ const WINDOW_HEIGHT: f32 = CARD_HEIGHT + 2.0 * SHADOW_PADDING;
 struct MouseClickTool {
     config: ClickConfig,
     calendar_armed: bool,
+    automation: Automation,
+    hotkeys: Option<HotkeyService>,
+    hotkey_requested: Option<Hotkey>,
+    notice: Option<String>,
+}
+
+impl MouseClickTool {
+    /// The button and the hotkey are the same switch: an idle app starts a job and an active
+    /// app asks the worker to stop. Clicking the button waits three seconds; the hotkey does not.
+    fn toggle(&mut self, waker: Waker, delay: Duration) {
+        if self.automation.is_active() {
+            self.automation.stop();
+            waker.wake();
+            return;
+        }
+
+        if let Err(error) = self.automation.start(&self.config, waker.clone(), delay) {
+            self.notice = Some(error);
+            waker.wake();
+        }
+    }
+
+    /// Keeps the global listener on the hotkey currently selected in the form.
+    fn sync_hotkey(&mut self, waker: Waker) {
+        let desired = self.config.hotkey;
+        if self.hotkey_requested == Some(desired) {
+            return;
+        }
+
+        self.hotkey_requested = Some(desired);
+        let service = self
+            .hotkeys
+            .get_or_insert_with(|| HotkeyService::new(waker.clone()));
+        if let Err(error) = service.rebind(desired) {
+            self.notice = Some(error);
+            waker.wake();
+        }
+    }
 }
 
 impl App for MouseClickTool {
@@ -56,6 +101,7 @@ impl App for MouseClickTool {
         }
 
         let theme = theme::app_theme();
+        let mut start_clicked = false;
 
         // The window itself is transparent. The card is smaller than this root so its shadow
         // has room to spread outside the card without being clipped.
@@ -102,11 +148,49 @@ impl App for MouseClickTool {
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
-                        ConfigPanel::show(ui, &mut self.config);
+                        start_clicked =
+                            ConfigPanel::show(ui, &mut self.config, self.automation.is_active());
                     });
                 });
             });
         });
+
+        let waker = ui.waker();
+        if start_clicked {
+            self.toggle(waker.clone(), clicker::BUTTON_START_DELAY);
+        }
+        self.sync_hotkey(waker.clone());
+
+        if let Some(notice) = self.notice.take() {
+            eprintln!("{notice}");
+            ui.toast(notice).danger();
+        }
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+
+        let waker = app.waker();
+        self.sync_hotkey(waker.clone());
+
+        if let Some(report) = self.automation.poll()
+            && let Some(error) = report.error
+        {
+            self.notice = Some(error);
+            waker.wake();
+        }
+
+        let presses = self
+            .hotkeys
+            .as_ref()
+            .map(HotkeyService::take_presses)
+            .unwrap_or_default();
+        for _ in presses {
+            self.toggle(waker.clone(), Duration::ZERO);
+        }
     }
 }
 
