@@ -325,12 +325,10 @@ fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -
         return JobReport::cancelled(0);
     }
 
-    // The schedule is absolute wall-clock time. Compute what remains after the countdown, so a
-    // schedule that passed during those three seconds fires immediately.
-    let schedule_wait = local_now()
-        .map(|now| remaining_until(task.schedule, now))
-        .unwrap_or(Duration::ZERO);
-    if !wait_for(cancel, schedule_wait) || is_cancelled(cancel) {
+    // The schedule is absolute wall-clock time. Waiting rechecks the local clock periodically, so
+    // a passed schedule, a DST change, a manual clock change or waking from sleep is picked up
+    // without staying anchored to a stale monotonic deadline.
+    if !wait_for_schedule(cancel, task.schedule) || is_cancelled(cancel) {
         return JobReport::cancelled(0);
     }
 
@@ -701,6 +699,10 @@ impl ClickTask {
     }
 }
 
+/// Longest single wait while a scheduled time is pending. The local wall clock is read again
+/// after each slice, which keeps DST transitions, manual clock changes and sleep/wake correct.
+const SCHEDULE_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Waits until `duration` has elapsed. Returns `true` on timeout and `false` when cancelled.
 fn wait_for(cancel: &Receiver<()>, duration: Duration) -> bool {
     if is_cancelled(cancel) {
@@ -765,6 +767,30 @@ impl Rng {
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Waits for an optional local date/time, recalculating the remaining duration from the current
+/// wall clock in short slices. Cancellation returns `false`; a missing or passed schedule returns
+/// `true` immediately.
+fn wait_for_schedule(cancel: &Receiver<()>, schedule: Option<(Date, Time)>) -> bool {
+    wait_for_schedule_with(cancel, schedule, local_now, wait_for)
+}
+
+fn wait_for_schedule_with(
+    cancel: &Receiver<()>,
+    schedule: Option<(Date, Time)>,
+    mut now: impl FnMut() -> Option<LocalNow>,
+    mut wait: impl FnMut(&Receiver<()>, Duration) -> bool,
+) -> bool {
+    loop {
+        let remaining = now().map_or(Duration::ZERO, |now| remaining_until(schedule, now));
+        if remaining.is_zero() {
+            return !is_cancelled(cancel);
+        }
+        if !wait(cancel, remaining.min(SCHEDULE_RECHECK_INTERVAL)) {
+            return false;
+        }
     }
 }
 
@@ -1011,6 +1037,82 @@ mod tests {
             now,
         );
         assert_eq!(next_day, Duration::from_secs(24 * 60 * 60));
+    }
+
+    #[test]
+    fn scheduled_wait_uses_short_slices_until_the_local_clock_reaches_the_target() {
+        let (_sender, cancel) = mpsc::channel::<()>();
+        let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(7, 31).unwrap()));
+        let initial = local_now_at(2026, 12, 24, 7, 30);
+        let now = Cell::new(LocalNow {
+            second: 58,
+            ..initial
+        });
+        let mut waits = Vec::new();
+
+        let waited = wait_for_schedule_with(
+            &cancel,
+            target,
+            || Some(now.get()),
+            |_, duration| {
+                waits.push(duration);
+                let mut next = now.get();
+                next.second += duration.as_secs() as u8;
+                if next.second >= 60 {
+                    next.minute += next.second / 60;
+                    next.second %= 60;
+                }
+                now.set(next);
+                true
+            },
+        );
+
+        assert!(waited);
+        assert_eq!(waits, vec![Duration::from_secs(1), Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn scheduled_wait_follows_the_wall_clock_after_a_manual_clock_change_or_sleep() {
+        let (_sender, cancel) = mpsc::channel::<()>();
+        let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(8, 0).unwrap()));
+        let now = Cell::new(local_now_at(2026, 12, 24, 7, 30));
+        let mut waits = Vec::new();
+
+        let waited = wait_for_schedule_with(
+            &cancel,
+            target,
+            || Some(now.get()),
+            |_, duration| {
+                waits.push(duration);
+                // Simulate the clock moving past the target while the worker slept.
+                now.set(local_now_at(2026, 12, 24, 8, 5));
+                true
+            },
+        );
+
+        assert!(waited);
+        assert_eq!(waits, vec![Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn scheduled_wait_stops_when_cancelled() {
+        let (_sender, cancel) = mpsc::channel::<()>();
+        let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(8, 0).unwrap()));
+        let now = local_now_at(2026, 12, 24, 7, 30);
+        let mut waits = 0;
+
+        let waited = wait_for_schedule_with(
+            &cancel,
+            target,
+            || Some(now),
+            |_, _| {
+                waits += 1;
+                false
+            },
+        );
+
+        assert!(!waited);
+        assert_eq!(waits, 1);
     }
 
     #[test]

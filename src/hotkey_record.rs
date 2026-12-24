@@ -6,8 +6,10 @@
 //! `GetAsyncKeyState`. CPUI's per-frame shortcuts remain as a fallback for input paths the poller
 //! cannot see (for example synthetic window messages).
 //!
-//! Pure modifier presses keep the recorder waiting for a main key. Escape cancels and restores
-//! the previous hotkey; the caller removes the old global registration while recording is active.
+//! Pure modifier presses keep the recorder waiting for a main key. Escape or losing window
+//! focus cancels and restores the previous hotkey; the caller removes the old global registration
+//! while recording is active. A recorded combination needs Ctrl or Alt plus a supported main key,
+//! so Shift-only combinations cannot capture ordinary typing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +20,7 @@ use std::time::Duration;
 
 use cpui::{Input, Key, KeyCode, Waker, t};
 
-use crate::config::{Hotkey, KeyCombo, named_key_virtual_key};
+use crate::config::{Hotkey, KeyCombo, is_supported_hotkey_key, named_key_virtual_key};
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,9 +36,10 @@ pub enum RecorderHint {
 pub enum RecordEvent {
     /// Still waiting for a supported main key.
     None,
-    /// A main key was pressed without Ctrl, Alt or Shift; recording continues.
+    /// A main key was pressed without Ctrl or Alt; recording continues.
     NeedsModifier,
-    /// The key has no Windows virtual-key mapping in the active layout; recording continues.
+    /// The key has no supported Windows virtual-key mapping in the active layout; recording
+    /// continues.
     UnsupportedKey,
     /// Escape was pressed. Contains the hotkey that was selected before recording began.
     Cancelled(Hotkey),
@@ -101,21 +104,35 @@ impl HotkeyRecorder {
 
     /// Enters recording mode using the real OS key state as well as CPUI's keyboard input.
     /// Used by the window; [`Self::start`] is the input-only version for the unit tests.
-    /// Recording still works through CPUI's shortcuts when the OS poller cannot start; the
-    /// error is returned so the caller can report it.
+    /// If the OS poller thread cannot start, recording is rolled back and the error is returned.
     pub fn start_with_capture(&mut self, previous: Hotkey, waker: Waker) -> Result<(), String> {
         self.start(previous);
 
         #[cfg(windows)]
         {
             let (sender, receiver) = mpsc::channel();
-            let poller = spawn_key_poller(sender, waker)?;
-            self.raw_events = Some(receiver);
-            self.poller = Some(poller);
+            match spawn_key_poller(sender, waker) {
+                Ok(poller) => {
+                    self.raw_events = Some(receiver);
+                    self.poller = Some(poller);
+                }
+                Err(error) => {
+                    self.finish();
+                    return Err(error);
+                }
+            }
         }
         #[cfg(not(windows))]
         let _ = waker;
         Ok(())
+    }
+
+    /// Cancels an active recording and returns the selection to restore, if any. Used when the
+    /// window loses focus so shortcuts typed in other applications are not captured.
+    pub fn cancel(&mut self) -> Option<Hotkey> {
+        let previous = self.previous?;
+        self.finish();
+        Some(previous)
     }
 
     fn stop_listener(&mut self) {
@@ -154,7 +171,7 @@ impl HotkeyRecorder {
                 return RecordEvent::Cancelled(previous);
             }
 
-            if !raw.ctrl && !raw.alt && !raw.shift {
+            if !raw.ctrl && !raw.alt {
                 self.hint = RecorderHint::NeedsModifier;
                 raw_hint = Some(RecordEvent::NeedsModifier);
                 continue;
@@ -166,6 +183,11 @@ impl HotkeyRecorder {
                 shift: raw.shift,
                 virtual_key: raw.virtual_key,
             };
+            if !combo.is_valid() {
+                self.hint = RecorderHint::UnsupportedKey;
+                raw_hint = Some(RecordEvent::UnsupportedKey);
+                continue;
+            }
             self.finish();
             return RecordEvent::Recorded(combo);
         }
@@ -187,12 +209,14 @@ impl HotkeyRecorder {
         }
 
         let modifiers = shortcut.mods;
-        if !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+        if !modifiers.ctrl && !modifiers.alt {
             self.hint = RecorderHint::NeedsModifier;
             return RecordEvent::NeedsModifier;
         }
 
-        let Some(virtual_key) = virtual_key(shortcut.key) else {
+        let Some(virtual_key) =
+            virtual_key(shortcut.key).filter(|virtual_key| is_supported_hotkey_key(*virtual_key))
+        else {
             self.hint = RecorderHint::UnsupportedKey;
             return RecordEvent::UnsupportedKey;
         };
@@ -214,16 +238,10 @@ const VK_ESCAPE: u16 = 0x1B;
 /// modifier keys themselves never become a recorded "main key".
 #[cfg(windows)]
 fn recordable_virtual_keys() -> Vec<u16> {
-    let mut keys = Vec::with_capacity(70);
+    let mut keys: Vec<u16> = (0..=u16::from(u8::MAX))
+        .filter(|virtual_key| is_supported_hotkey_key(*virtual_key))
+        .collect();
     keys.push(VK_ESCAPE);
-    keys.extend(0x30..=0x39); // 0-9
-    keys.extend(0x41..=0x5A); // A-Z
-    keys.extend(0x70..=0x7B); // F1-F12
-    keys.extend([
-        0x08, 0x09, 0x0D, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E,
-    ]);
-    keys.extend(0xBA..=0xC0); // punctuation keys
-    keys.extend(0xDB..=0xDE);
     keys
 }
 
@@ -401,6 +419,65 @@ mod tests {
         assert_eq!(event, RecordEvent::Cancelled(previous));
         assert!(!recorder.is_recording());
         assert_eq!(recorder.hint(), RecorderHint::None);
+    }
+
+    #[test]
+    fn cancel_restores_the_previous_selection_and_stops_recording() {
+        let previous = Hotkey::Custom(combo(true, false, false, 0x41));
+        let mut recorder = HotkeyRecorder::default();
+        recorder.start(previous);
+        assert_eq!(recorder.cancel(), Some(previous));
+        assert!(!recorder.is_recording());
+        assert_eq!(recorder.hint(), RecorderHint::None);
+        assert_eq!(recorder.cancel(), None);
+    }
+
+    #[test]
+    fn shift_only_combinations_keep_recording_and_ask_for_ctrl_or_alt() {
+        let mut recorder = HotkeyRecorder::default();
+        recorder.start(Hotkey::F1);
+        let input = press(&[Shortcut::new('K').shift()]);
+        assert_eq!(recorder.handle_input(&input), RecordEvent::NeedsModifier);
+        assert_eq!(recorder.hint(), RecorderHint::NeedsModifier);
+        assert!(recorder.is_recording());
+
+        let (sender, receiver) = mpsc::channel();
+        recorder.raw_events = Some(receiver);
+        sender
+            .send(RawKeyEvent {
+                virtual_key: 0x4B,
+                ctrl: false,
+                alt: false,
+                shift: true,
+            })
+            .unwrap();
+        assert_eq!(
+            recorder.handle_input(&Input::default()),
+            RecordEvent::NeedsModifier
+        );
+        assert!(recorder.is_recording());
+    }
+
+    #[test]
+    fn raw_unsupported_main_keys_keep_recording() {
+        let mut recorder = HotkeyRecorder::default();
+        recorder.start(Hotkey::F1);
+        let (sender, receiver) = mpsc::channel();
+        recorder.raw_events = Some(receiver);
+        sender
+            .send(RawKeyEvent {
+                virtual_key: 0x10, // Shift as a main key
+                ctrl: true,
+                alt: false,
+                shift: false,
+            })
+            .unwrap();
+        assert_eq!(
+            recorder.handle_input(&Input::default()),
+            RecordEvent::UnsupportedKey
+        );
+        assert_eq!(recorder.hint(), RecorderHint::UnsupportedKey);
+        assert!(recorder.is_recording());
     }
 
     #[test]

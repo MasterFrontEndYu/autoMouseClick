@@ -45,6 +45,15 @@ impl ConfigPanel {
         let theme = ui.theme();
         let mut start_clicked = false;
 
+        // Losing focus (Alt+Tab, another app, etc.) cancels recording and restores the previous
+        // hotkey instead of continuing to capture global key presses in the background.
+        if recorder.is_recording()
+            && !ui.window_focused()
+            && let Some(previous) = recorder.cancel()
+        {
+            config.hotkey = previous;
+        }
+
         // Finish a recording before drawing, so the select and Start button show the captured
         // combination (or the restored previous choice) in this same frame. Recording starts
         // later in the frame when the user picks Custom, so that click itself is not captured.
@@ -199,6 +208,7 @@ impl ConfigPanel {
                                     && let Err(error) =
                                         recorder.start_with_capture(hotkey_before, ui.waker())
                                 {
+                                    config.hotkey = hotkey_before;
                                     *notice = Some(error);
                                 }
 

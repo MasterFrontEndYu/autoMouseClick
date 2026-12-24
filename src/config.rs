@@ -85,6 +85,29 @@ pub struct KeyCombo {
     pub virtual_key: u16,
 }
 
+impl KeyCombo {
+    /// Custom combinations must include Ctrl or Alt and use a supported non-modifier main key.
+    /// This keeps a combo from capturing ordinary typing (such as Shift+K or a bare letter).
+    pub(crate) fn is_valid(self) -> bool {
+        (self.ctrl || self.alt) && is_supported_hotkey_key(self.virtual_key)
+    }
+}
+
+/// Main keys a custom global hotkey can use. Escape and modifier keys are intentionally excluded;
+/// the recorder and the settings parser share this set so a hand-edited file cannot register a
+/// combination the recorder would refuse.
+pub(crate) fn is_supported_hotkey_key(virtual_key: u16) -> bool {
+    matches!(
+        virtual_key,
+        0x08 | 0x09 | 0x0D | 0x20 | 0x21..=0x28 | 0x2D | 0x2E
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | 0x70..=0x7B
+            | 0xBA..=0xC0
+            | 0xDB..=0xDE
+    )
+}
+
 impl fmt::Display for KeyCombo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.ctrl {
@@ -359,6 +382,19 @@ impl ClickConfig {
         )
     }
 
+    /// Whether the settings that are actually written to disk match. The trigger date/time is
+    /// deliberately excluded because every launch starts with the startup time.
+    fn same_persisted(&self, other: &Self) -> bool {
+        self.interval == other.interval
+            && self.script_mode == other.script_mode
+            && self.click_count == other.click_count
+            && self.program_path == other.program_path
+            && self.script_file == other.script_file
+            && self.hotkey == other.hotkey
+            && self.random_jitter == other.random_jitter
+            && self.log == other.log
+    }
+
     pub fn start_button_label(&self) -> String {
         t!("start", hotkey = self.hotkey.display_label()).to_string()
     }
@@ -411,6 +447,20 @@ impl Settings {
             config: config.clone(),
             language: cpui::i18n::language(),
         }
+    }
+
+    /// Compares only the values that [`Self::to_text`] persists.
+    pub fn same_persisted(&self, other: &Self) -> bool {
+        self.language == other.language && self.config.same_persisted(&other.config)
+    }
+
+    /// Fills in the active interface language when an existing file had no language entry, so a
+    /// first launch does not immediately rewrite the file just to record the fallback language.
+    pub fn with_active_language(mut self) -> Self {
+        if self.language.is_none() {
+            self.language = cpui::i18n::language();
+        }
+        self
     }
 
     pub fn file_path() -> PathBuf {
@@ -557,15 +607,16 @@ fn parse_hotkey(value: &str) -> Option<Hotkey> {
     let alt = parse_flag(parts.next()?)?;
     let shift = parse_flag(parts.next()?)?;
     let virtual_key = parts.next()?.parse::<u16>().ok()?;
-    if parts.next().is_some() || virtual_key == 0 {
+    if parts.next().is_some() {
         return None;
     }
-    Some(Hotkey::Custom(KeyCombo {
+    let combo = KeyCombo {
         ctrl,
         alt,
         shift,
         virtual_key,
-    }))
+    };
+    combo.is_valid().then_some(Hotkey::Custom(combo))
 }
 
 fn parse_flag(value: &str) -> Option<bool> {
@@ -812,5 +863,51 @@ mod tests {
         assert_eq!(loaded.config.interval, defaults.interval);
         assert_eq!(loaded.config.script_mode, defaults.script_mode);
         assert_eq!(loaded.config.hotkey, defaults.hotkey);
+    }
+
+    #[test]
+    fn custom_hotkeys_require_ctrl_or_alt_and_a_supported_main_key() {
+        let valid = KeyCombo {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            virtual_key: 0x4B,
+        };
+        assert_eq!(parse_hotkey("Custom:1:0:1:75"), Some(Hotkey::Custom(valid)));
+        assert_eq!(
+            parse_hotkey("Custom:0:1:0:123"),
+            Some(Hotkey::Custom(KeyCombo {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                virtual_key: 0x7B,
+            }))
+        );
+
+        for invalid in [
+            "Custom:0:0:0:65",  // bare letter
+            "Custom:0:0:1:65",  // Shift-only letter
+            "Custom:1:0:0:16",  // modifier as the main key
+            "Custom:1:0:0:27",  // Escape is reserved for cancelling recording
+            "Custom:1:0:0:255", // unsupported virtual key
+            "Custom:1:0:0:0",   // missing key
+        ] {
+            assert_eq!(parse_hotkey(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn persistence_comparison_ignores_the_trigger_fields() {
+        let mut settings = Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        };
+        let original = settings.clone();
+        settings.config.trigger_date = Some(Date::new(2099, 1, 1).unwrap());
+        settings.config.trigger_time = Some(Time::new(1, 2).unwrap());
+        assert!(settings.same_persisted(&original));
+
+        settings.config.interval += 1;
+        assert!(!settings.same_persisted(&original));
     }
 }

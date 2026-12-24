@@ -63,6 +63,7 @@ struct AutoMouseClick {
 
 impl AutoMouseClick {
     fn new(settings: Settings) -> Self {
+        let settings = settings.with_active_language();
         Self {
             config: settings.config.clone(),
             calendar_armed: false,
@@ -147,7 +148,17 @@ impl AutoMouseClick {
             return None;
         }
         let settings = Settings::current(&self.config);
-        if self.last_saved == settings || self.last_save_attempt.as_ref() == Some(&settings) {
+        if self.last_saved.same_persisted(&settings) {
+            // Returning to the saved settings clears any failed attempt, so changing back to the
+            // same unsaved value later is allowed to try again.
+            self.last_save_attempt = None;
+            return None;
+        }
+        if self
+            .last_save_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.same_persisted(&settings))
+        {
             return None;
         }
         self.last_save_attempt = Some(settings.clone());
@@ -403,6 +414,84 @@ mod tests {
         assert_eq!(app.last_saved.config.interval, 1000);
         assert!(app.notice.is_none());
         assert_eq!(Settings::load_from(&good_path).config.interval, 1000);
+
+        let _ = fs::remove_file(&good_path);
+        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
+        let _ = fs::remove_dir_all(&bad_path);
+    }
+
+    #[test]
+    fn trigger_changes_do_not_save_and_first_launch_does_not_write_defaults() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir();
+        let good_path = root.join(format!("{}.ini", unique_name("trigger-save")));
+        let bad_path = root.join(unique_name("trigger-save-fail-dir"));
+        fs::create_dir_all(&bad_path).unwrap();
+
+        let initial = Settings {
+            config: ClickConfig {
+                interval: 500,
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        };
+        initial.save_to(&good_path).unwrap();
+        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
+
+        // Only the non-persisted trigger changes: this must not try to save, even to a bad path.
+        app.config.trigger_date = Some(cpui::Date::new(2099, 1, 1).unwrap());
+        app.config.trigger_time = Some(cpui::Time::new(1, 2).unwrap());
+        assert!(app.persist_to(&bad_path).is_none());
+        assert!(app.last_save_attempt.is_none());
+        assert!(app.notice.is_none());
+
+        // Settings loaded without a language compare equal after adopting the active language,
+        // so a fresh launch does not write just to persist the fallback.
+        let mut fresh = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: None,
+        });
+        assert!(fresh.persist_to(&bad_path).is_none());
+        assert!(fresh.notice.is_none());
+
+        let _ = fs::remove_file(&good_path);
+        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
+        let _ = fs::remove_dir_all(&bad_path);
+    }
+
+    #[test]
+    fn a_failed_save_is_retried_after_reverting_and_changing_back() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir();
+        let good_path = root.join(format!("{}.ini", unique_name("save-revert-retry")));
+        let bad_path = root.join(unique_name("save-revert-retry-dir"));
+        fs::create_dir_all(&bad_path).unwrap();
+
+        let initial = Settings {
+            config: ClickConfig {
+                interval: 500,
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        };
+        initial.save_to(&good_path).unwrap();
+        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
+
+        app.config.interval = 750;
+        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
+        assert!(app.notice.is_some());
+
+        // Reverting to the saved value does not save and clears the failed-attempt marker.
+        app.notice = None;
+        app.config.interval = 500;
+        assert!(app.persist_to(&bad_path).is_none());
+        assert!(app.last_save_attempt.is_none());
+        assert!(app.notice.is_none());
+
+        // Changing back to the same value that failed before now tries again.
+        app.config.interval = 750;
+        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
+        assert!(app.notice.is_some());
 
         let _ = fs::remove_file(&good_path);
         let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
