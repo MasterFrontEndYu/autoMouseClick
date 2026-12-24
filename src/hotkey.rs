@@ -27,18 +27,28 @@ pub struct HotkeyService {
     /// recording. Remembered so a failed custom registration can still restore the key that
     /// worked before recording started; cleared once any key registers successfully.
     suspended: Option<KeyCombo>,
-    presses: Receiver<()>,
-    press_sender: Sender<()>,
     active: Option<Active>,
+    /// Listeners that did not exit within the stop timeout. Until their `running` flag clears,
+    /// they may still own their registration, so the same combination must not be rebound yet.
+    stalled: Vec<StalledListener>,
     waker: Waker,
 }
 
 struct Active {
+    combo: KeyCombo,
     #[cfg(windows)]
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
     /// Cleared by the listener after it unregisters and just before it exits. The flag lets the
     /// UI notice an unexpected exit immediately, without waiting for the OS thread to finish.
+    running: Arc<AtomicBool>,
+    /// This listener's own queue; replacing the listener also disconnects the old queue so a
+    /// detached listener cannot deliver a late press to the new selection.
+    presses: Receiver<()>,
+}
+
+struct StalledListener {
+    combo: KeyCombo,
     running: Arc<AtomicBool>,
 }
 
@@ -56,13 +66,11 @@ impl Active {
 
 impl HotkeyService {
     pub fn new(waker: Waker) -> Self {
-        let (press_sender, presses) = mpsc::channel();
         Self {
             requested: None,
             suspended: None,
-            presses,
-            press_sender,
             active: None,
+            stalled: Vec::new(),
             waker,
         }
     }
@@ -75,6 +83,7 @@ impl HotkeyService {
         // A listener can end without anyone asking it to (a message-loop error, for example).
         // Forget such a registration before the equality check below would mistake it for live.
         self.forget_finished_listener();
+        self.prune_stalled();
         if self.requested == combo && (combo.is_none() || self.active.is_some()) {
             return Ok(());
         }
@@ -93,9 +102,15 @@ impl HotkeyService {
             return Ok(());
         };
 
+        if self.is_stalled(combo) {
+            let error = t!("error-hotkey-listener-stuck", combo = combo.to_string()).to_string();
+            self.restore_fallback(fallback, combo);
+            return Err(error);
+        }
+
         #[cfg(windows)]
         {
-            match spawn_listener(combo, self.waker.clone(), self.press_sender.clone()) {
+            match spawn_listener(combo, self.waker.clone()) {
                 Ok(active) => {
                     self.active = Some(active);
                     self.requested = Some(combo);
@@ -103,15 +118,7 @@ impl HotkeyService {
                     Ok(())
                 }
                 Err(error) => {
-                    if let Some(fallback) = fallback
-                        && fallback != combo
-                        && let Ok(active) =
-                            spawn_listener(fallback, self.waker.clone(), self.press_sender.clone())
-                    {
-                        self.active = Some(active);
-                        self.requested = Some(fallback);
-                        self.suspended = None;
-                    }
+                    self.restore_fallback(fallback, combo);
                     Err(error)
                 }
             }
@@ -122,6 +129,36 @@ impl HotkeyService {
             let _ = (combo, fallback);
             Err(t!("error-hotkeys-windows-only").to_string())
         }
+    }
+
+    /// Tries to restore `fallback` after registering `attempted` failed. A fallback that is
+    /// itself still owned by a detached listener is left alone.
+    fn restore_fallback(&mut self, fallback: Option<KeyCombo>, attempted: KeyCombo) {
+        let Some(fallback) = fallback else {
+            return;
+        };
+        if fallback == attempted || self.is_stalled(fallback) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(active) = spawn_listener(fallback, self.waker.clone()) {
+            self.active = Some(active);
+            self.requested = Some(fallback);
+            self.suspended = None;
+        }
+        #[cfg(not(windows))]
+        let _ = fallback;
+    }
+
+    fn prune_stalled(&mut self) {
+        self.stalled
+            .retain(|stalled| stalled.running.load(Ordering::Acquire));
+    }
+
+    fn is_stalled(&self, combo: KeyCombo) -> bool {
+        self.stalled
+            .iter()
+            .any(|stalled| stalled.running.load(Ordering::Acquire) && stalled.combo == combo)
     }
 
     /// Whether a key is currently registered with Windows. Used by the UI to decide whether a
@@ -150,9 +187,12 @@ impl HotkeyService {
         }
     }
 
-    /// Returns how many hotkey presses arrived since the previous call. Called from the UI thread.
+    /// Returns how many hotkey presses arrived on the active listener since the previous call.
+    /// Called from the UI thread.
     pub fn take_press_count(&self) -> usize {
-        self.presses.try_iter().count()
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.presses.try_iter().count())
     }
 
     fn stop_active(&mut self) {
@@ -170,16 +210,25 @@ impl HotkeyService {
                     eprintln!("Could not ask the hotkey listener to stop: {error}");
                 }
             }
-            if let Some(thread) = active.thread.take()
-                && !crate::threading::join_with_timeout(thread, STOP_TIMEOUT)
-            {
+            let timed_out = active
+                .thread
+                .take()
+                .is_some_and(|thread| !crate::threading::join_with_timeout(thread, STOP_TIMEOUT));
+            if timed_out {
                 // Never block the UI forever on a listener that failed to shut down; it is
-                // detached and will unregister its key whenever it finally exits.
+                // detached and will unregister its key whenever it finally exits. Remember its
+                // combination while it may still own the registration so it is not rebound.
                 eprintln!("The hotkey listener did not stop within {STOP_TIMEOUT:?}; detaching it");
+                if active.running.load(Ordering::Acquire) {
+                    self.stalled.push(StalledListener {
+                        combo: active.combo,
+                        running: Arc::clone(&active.running),
+                    });
+                }
             }
-            // A deliberate rebind or recording stop discards presses already queued by the old
-            // listener, so an old key cannot toggle a job after the selection changed.
-            let _ = self.take_press_count();
+            // Dropping `active` closes its press queue, so presses already queued by the old
+            // listener cannot toggle a job after the selection changed, and a detached listener
+            // can no longer deliver presses to the new active queue.
         }
     }
 }
@@ -197,12 +246,9 @@ const HOTKEY_ID: i32 = 0x233;
 const STOP_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 #[cfg(windows)]
-fn spawn_listener(
-    combo: KeyCombo,
-    waker: Waker,
-    press_sender: Sender<()>,
-) -> Result<Active, String> {
+fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
     let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
+    let (press_sender, presses) = mpsc::channel();
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
 
@@ -213,9 +259,11 @@ fn spawn_listener(
 
     match ready.recv() {
         Ok(Ok(thread_id)) => Ok(Active {
+            combo,
             thread_id,
             thread: Some(thread),
             running,
+            presses,
         }),
         Ok(Err(error)) => {
             let _ = thread.join();
@@ -330,11 +378,14 @@ mod tests {
         while !thread.is_finished() {
             std::thread::yield_now();
         }
+        let (_press_sender, presses) = mpsc::channel();
         service.requested = Some(combo);
         service.active = Some(Active {
+            combo,
             thread_id: 0,
             thread: Some(thread),
             running: Arc::new(AtomicBool::new(true)),
+            presses,
         });
 
         assert!(!service.has_active());
@@ -357,11 +408,14 @@ mod tests {
             shift: false,
             virtual_key: 0x4B,
         };
+        let (_press_sender, presses) = mpsc::channel();
         service.requested = Some(combo);
         service.active = Some(Active {
+            combo,
             thread_id: 0,
             thread: Some(thread),
             running: Arc::new(AtomicBool::new(false)),
+            presses,
         });
 
         assert!(!service.has_active());
@@ -373,16 +427,50 @@ mod tests {
     fn stopping_an_active_listener_discards_queued_presses() {
         let mut service = HotkeyService::new(Waker::new(|| {}));
         let thread = std::thread::spawn(|| {});
+        let combo = KeyCombo {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            virtual_key: 0x4B,
+        };
+        let (press_sender, presses) = mpsc::channel();
         service.active = Some(Active {
+            combo,
             thread_id: 0,
             thread: Some(thread),
             running: Arc::new(AtomicBool::new(false)),
+            presses,
         });
-        service.press_sender.send(()).unwrap();
+        press_sender.send(()).unwrap();
 
         service.stop_active();
 
         assert_eq!(service.take_press_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stalled_listener_blocks_rebinding_its_combination_until_it_exits() {
+        let _language = crate::i18n::test_support::english();
+        let combo = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            virtual_key: 0x86, // F23
+        };
+        let mut service = HotkeyService::new(Waker::new(|| {}));
+        let running = Arc::new(AtomicBool::new(true));
+        service.stalled.push(StalledListener {
+            combo,
+            running: Arc::clone(&running),
+        });
+
+        assert!(service.rebind(Some(combo)).is_err());
+        assert!(!service.has_active());
+
+        running.store(false, Ordering::Release);
+        service.prune_stalled();
+        assert!(service.stalled.is_empty());
     }
 
     #[cfg(windows)]

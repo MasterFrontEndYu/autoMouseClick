@@ -28,6 +28,18 @@ job-stopped = { $count ->
     [one] Task stopped after { $count } action.
    *[other] Task stopped after { $count } actions.
 }
+job-finished-steps = { $count ->
+    [one] Custom script finished after { $count } step.
+   *[other] Custom script finished after { $count } steps.
+}
+job-stopped-steps = { $count ->
+    [one] Custom script stopped after { $count } step.
+   *[other] Custom script stopped after { $count } steps.
+}
+job-finished-program = Program launched.
+job-stopped-program = Program launch stopped before starting.
+job-finished-hold = Long press finished; the mouse button was released.
+job-stopped-hold = Long press stopped; the mouse button was released.
 
 mode-left-click = Left click
 mode-right-click = Right click
@@ -116,6 +128,8 @@ error-hotkey-thread-stopped = The hotkey thread stopped before registering its k
 error-hotkey-register = Hotkey { $combo } could not be registered (it may already be used by another app): { $detail }
 error-start-recorder-thread = Could not start the key recording thread: { $detail }
 error-recorder-thread-stopped = The key recording thread stopped before it was ready.
+error-recorder-interrupted = Key recording stopped unexpectedly. Please try again.
 error-install-key-hook = Could not install the keyboard hook: { $detail }
+error-hotkey-listener-stuck = The previous listener for hotkey { $combo } has not exited yet; try again shortly.
 error-save-settings = Could not save settings: { $detail }
 error-log-actions = Could not write the action log "{ $path }": { $detail }

@@ -17,7 +17,7 @@ mod threading;
 mod title_bar;
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -69,10 +69,10 @@ struct AutoMouseClick {
     /// Whether the active job should append its finish/stop/failure line to the action log.
     /// Captured when the job starts so toggling the checkbox mid-job cannot split one job's log.
     job_logging: bool,
-    log_path: PathBuf,
+    action_log: action_log::ActionLog,
     /// The latest action log write failure, used to avoid repeating the same notice.
     log_error: Option<String>,
-    notices: VecDeque<String>,
+    notices: VecDeque<notification::Notice>,
     last_saved: Settings,
     /// The last settings whose save was attempted. While an attempt is waiting for its retry
     /// deadline this prevents retrying every frame; changing a setting allows an immediate try.
@@ -104,7 +104,7 @@ impl AutoMouseClick {
             hotkey_recorder: HotkeyRecorder::default(),
             hotkey_unavailable: false,
             job_logging: false,
-            log_path: action_log::file_path(),
+            action_log: action_log::ActionLog::new(action_log::file_path()),
             log_error: None,
             notices: VecDeque::new(),
             last_saved: settings,
@@ -118,16 +118,29 @@ impl AutoMouseClick {
     }
 
     fn notify(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        // Retrying a failing action can produce the same message again while it is already on
+        self.notify_kind(notification::NotificationKind::Error, message);
+    }
+
+    fn notify_kind(&mut self, kind: notification::NotificationKind, message: impl Into<String>) {
+        let notice = notification::Notice::new(message, kind);
+        // Retrying a failing action can produce the same error again while it is already on
         // screen or queued; keep one copy so repeated clicks cannot build a long backlog.
-        let already_showing = self
-            .active_notification
-            .as_ref()
-            .is_some_and(|notice| notice.message == message);
-        if !already_showing && !self.notices.contains(&message) {
-            self.notices.push_back(message);
+        // Successful/neutral task results are never deduplicated: two identical results in a
+        // row are two separate events the user should see.
+        if kind == notification::NotificationKind::Error {
+            let already_showing = self
+                .active_notification
+                .as_ref()
+                .is_some_and(|active| active.kind == kind && active.message == notice.message);
+            let already_queued = self
+                .notices
+                .iter()
+                .any(|queued| queued.kind == kind && queued.message == notice.message);
+            if already_showing || already_queued {
+                return;
+            }
         }
+        self.notices.push_back(notice);
     }
 
     /// The button and the hotkey are the same switch: an idle app starts a job and an active
@@ -164,25 +177,32 @@ impl AutoMouseClick {
         }
     }
 
-    /// Appends one line to the action log, reporting a write failure through the notice queue
-    /// without repeating the same error.
+    /// Queues one line for the background action log writer.
     fn log_line(&mut self, message: &str) {
-        match action_log::append_line(&self.log_path, message) {
-            Ok(()) => self.log_error = None,
-            Err(error) => {
-                let message = t!(
-                    "error-log-actions",
-                    path = self.log_path.display().to_string(),
-                    detail = error.to_string()
-                )
-                .to_string();
-                let is_new_error = self.log_error.as_deref() != Some(message.as_str());
-                self.log_error = Some(message.clone());
-                if is_new_error {
-                    eprintln!("{message}");
-                    self.notify(message);
-                }
+        if let Err(detail) = self.action_log.append(message.to_owned()) {
+            self.report_log_error(detail);
+        }
+    }
+
+    /// Applies completed background log writes. Success clears the persistent error state; a
+    /// failure is reported through the notice queue without repeating the same error.
+    fn drain_log_results(&mut self) {
+        for result in self.action_log.take_results() {
+            match result {
+                Ok(()) => self.log_error = None,
+                Err(detail) => self.report_log_error(detail),
             }
+        }
+    }
+
+    fn report_log_error(&mut self, detail: String) {
+        let path = self.action_log.path().display().to_string();
+        let message = t!("error-log-actions", path = path, detail = detail).to_string();
+        let is_new_error = self.log_error.as_deref() != Some(message.as_str());
+        self.log_error = Some(message.clone());
+        if is_new_error {
+            eprintln!("{message}");
+            self.notify(message);
         }
     }
 
@@ -191,11 +211,17 @@ impl AutoMouseClick {
     fn handle_report(&mut self, report: JobReport) {
         let logging = self.job_logging;
         self.job_logging = false;
+        let mode = report.mode;
+        let completed = report.completed;
         if let Some(error) = report.error {
             if logging {
+                let outcome = if report.cancelled {
+                    "stopped"
+                } else {
+                    "failed"
+                };
                 let line = format!(
-                    "job failed completed={} error={}",
-                    report.completed,
+                    "job {outcome} completed={completed} error={}",
                     action_log::quote(&error)
                 );
                 self.log_line(&line);
@@ -203,16 +229,41 @@ impl AutoMouseClick {
             self.notify(error);
         } else if report.cancelled {
             if logging {
-                let line = format!("job stopped completed={}", report.completed);
+                let line = format!("job stopped completed={completed}");
                 self.log_line(&line);
             }
-            self.notify(t!("job-stopped", count = report.completed).to_string());
+            let message = match mode {
+                ScriptMode::LeftClick
+                | ScriptMode::RightClick
+                | ScriptMode::ScrollUp
+                | ScriptMode::ScrollDown => t!("job-stopped", count = completed).to_string(),
+                ScriptMode::Custom => t!("job-stopped-steps", count = completed).to_string(),
+                ScriptMode::LaunchProgram => t!("job-stopped-program").to_string(),
+                ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-stopped-hold").to_string(),
+            };
+            self.notify_kind(notification::NotificationKind::Info, message);
         } else {
             if logging {
-                let line = format!("job finished completed={}", report.completed);
+                let line = format!("job finished completed={completed}");
                 self.log_line(&line);
             }
-            self.notify(t!("job-finished", count = report.completed).to_string());
+            let message = match mode {
+                ScriptMode::LeftClick
+                | ScriptMode::RightClick
+                | ScriptMode::ScrollUp
+                | ScriptMode::ScrollDown => t!("job-finished", count = completed).to_string(),
+                ScriptMode::Custom => t!("job-finished-steps", count = completed).to_string(),
+                ScriptMode::LaunchProgram => t!("job-finished-program").to_string(),
+                ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-finished-hold").to_string(),
+            };
+            self.notify_kind(notification::NotificationKind::Success, message);
+        }
+    }
+
+    /// Cancels and joins a still-running worker during shutdown, recording its final result.
+    fn finish_active_job(&mut self) {
+        if let Some(report) = self.automation.shutdown() {
+            self.handle_report(report);
         }
     }
 
@@ -514,11 +565,14 @@ impl App for AutoMouseClick {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         if app.windows().is_empty() {
+            self.finish_active_job();
             app.quit();
             return;
         }
 
         let waker = app.waker();
+        self.action_log.set_waker(waker.clone());
+        self.drain_log_results();
         self.sync_hotkey(waker.clone());
 
         if let Some(report) = self.automation.poll() {
@@ -535,6 +589,14 @@ impl App for AutoMouseClick {
             self.toggle(waker.clone(), Duration::ZERO);
         }
         self.persist(&waker);
+    }
+}
+
+impl Drop for AutoMouseClick {
+    fn drop(&mut self) {
+        // `cpui::run` drops the app after the window closes. Cancel and record an active job
+        // here even if the update loop exited before its next window check.
+        self.finish_active_job();
     }
 }
 
@@ -661,13 +723,13 @@ mod tests {
         assert_eq!(app.last_saved.config.interval, 500);
         assert_eq!(app.notices.len(), 2);
         assert_eq!(
-            app.notices.front().map(String::as_str),
+            app.notices.front().map(|notice| notice.message.as_str()),
             Some("Earlier error")
         );
         assert!(
             app.notices
                 .iter()
-                .any(|notice| notice.contains("Could not save settings")),
+                .any(|notice| notice.message.contains("Could not save settings")),
             "save failure should be shown in the UI: {:?}",
             app.notices
         );
@@ -909,36 +971,212 @@ mod tests {
             },
             language: Some("en-US".to_owned()),
         });
-        app.log_path = path.clone();
+        app.action_log = action_log::ActionLog::new(path.clone());
 
         app.log_line(&job_start_log_line(&app.config));
         app.job_logging = true;
         app.handle_report(JobReport {
+            mode: ScriptMode::LeftClick,
             completed: 3,
             cancelled: false,
             error: None,
         });
         assert_eq!(
-            app.notices.front().map(String::as_str),
+            app.notices.front().map(|notice| notice.message.as_str()),
             Some("Task finished: 3 actions completed.")
+        );
+        assert_eq!(
+            app.notices.front().map(|notice| notice.kind),
+            Some(notification::NotificationKind::Success)
         );
 
         app.job_logging = true;
         app.handle_report(JobReport {
+            mode: ScriptMode::LeftClick,
             completed: 1,
             cancelled: true,
             error: None,
         });
         assert_eq!(
-            app.notices.back().map(String::as_str),
+            app.notices.back().map(|notice| notice.message.as_str()),
             Some("Task stopped after 1 action.")
+        );
+        assert_eq!(
+            app.notices.back().map(|notice| notice.kind),
+            Some(notification::NotificationKind::Info)
         );
         assert!(!app.job_logging);
 
+        app.action_log.flush();
+        app.drain_log_results();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("job started mode=left-click interval_ms="));
         assert!(text.contains("job finished completed=3"));
         assert!(text.contains("job stopped completed=1"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn job_notices_use_wording_that_matches_the_mode() {
+        let _language = crate::i18n::test_support::english();
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+
+        app.handle_report(JobReport {
+            mode: ScriptMode::Custom,
+            completed: 4,
+            cancelled: false,
+            error: None,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::Custom,
+            completed: 2,
+            cancelled: true,
+            error: None,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::LaunchProgram,
+            completed: 1,
+            cancelled: false,
+            error: None,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::LaunchProgram,
+            completed: 0,
+            cancelled: true,
+            error: None,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::LeftHold,
+            completed: 0,
+            cancelled: true,
+            error: None,
+        });
+
+        let messages: Vec<_> = app
+            .notices
+            .iter()
+            .map(|notice| notice.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Custom script finished after 4 steps.",
+                "Custom script stopped after 2 steps.",
+                "Program launched.",
+                "Program launch stopped before starting.",
+                "Long press stopped; the mouse button was released.",
+            ]
+        );
+        assert_eq!(
+            app.notices
+                .iter()
+                .map(|notice| notice.kind)
+                .collect::<Vec<_>>(),
+            [
+                notification::NotificationKind::Success,
+                notification::NotificationKind::Info,
+                notification::NotificationKind::Success,
+                notification::NotificationKind::Info,
+                notification::NotificationKind::Info,
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_task_result_notices_are_kept_but_errors_are_deduplicated() {
+        let _language = crate::i18n::test_support::english();
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+        app.notify_kind(notification::NotificationKind::Success, "Done");
+        app.notify_kind(notification::NotificationKind::Success, "Done");
+        app.notify_kind(notification::NotificationKind::Info, "Stopped");
+        app.notify_kind(notification::NotificationKind::Info, "Stopped");
+        app.notify("Failed");
+        app.notify("Failed");
+
+        assert_eq!(app.notices.len(), 5);
+        assert_eq!(app.notices[0].kind, notification::NotificationKind::Success);
+        assert_eq!(app.notices[1].kind, notification::NotificationKind::Success);
+        assert_eq!(app.notices[2].kind, notification::NotificationKind::Info);
+        assert_eq!(app.notices[3].kind, notification::NotificationKind::Info);
+        assert_eq!(app.notices[4].kind, notification::NotificationKind::Error);
+    }
+
+    #[test]
+    fn a_stopped_job_with_a_release_error_logs_both_outcomes() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir().join(unique_name("job-stopped-error"));
+        let path = root.join("actions.log");
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+        app.action_log = action_log::ActionLog::new(path.clone());
+        app.job_logging = true;
+        app.handle_report(JobReport {
+            mode: ScriptMode::LeftHold,
+            completed: 0,
+            cancelled: true,
+            error: Some("release failed".to_owned()),
+        });
+
+        assert_eq!(
+            app.notices.front().map(|notice| notice.message.as_str()),
+            Some("release failed")
+        );
+        assert_eq!(
+            app.notices.front().map(|notice| notice.kind),
+            Some(notification::NotificationKind::Error)
+        );
+
+        app.action_log.flush();
+        app.drain_log_results();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("job stopped completed=0 error=\"release failed\""));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exiting_with_a_running_job_logs_that_it_stopped() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir().join(unique_name("job-exit-log"));
+        let path = root.join("actions.log");
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+        app.action_log = action_log::ActionLog::new(path.clone());
+        app.automation
+            .start(
+                &app.config,
+                cpui::Waker::new(|| {}),
+                Duration::from_secs(3_600),
+            )
+            .unwrap();
+        app.job_logging = true;
+
+        app.finish_active_job();
+        app.action_log.flush();
+        app.drain_log_results();
+
+        assert!(!app.automation.is_active());
+        assert_eq!(
+            app.notices.back().map(|notice| notice.message.as_str()),
+            Some("Task stopped after 0 actions.")
+        );
+        assert_eq!(
+            app.notices.back().map(|notice| notice.kind),
+            Some(notification::NotificationKind::Info)
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("job stopped completed=0"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -955,10 +1193,12 @@ mod tests {
             config: ClickConfig::default(),
             language: Some("en-US".to_owned()),
         });
-        app.log_path = blocking_file.join("actions.log");
+        app.action_log = action_log::ActionLog::new(blocking_file.join("actions.log"));
 
         app.log_line("first line");
         app.log_line("second line");
+        app.action_log.flush();
+        app.drain_log_results();
         assert_eq!(
             app.notices.len(),
             1,
@@ -969,6 +1209,7 @@ mod tests {
             app.notices
                 .front()
                 .unwrap()
+                .message
                 .starts_with("Could not write the action log")
         );
 

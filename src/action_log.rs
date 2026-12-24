@@ -2,29 +2,82 @@
 //!
 //! Each job appends a few short timestamped lines (start, finish/stop/failure) instead of one
 //! line per injected click. That keeps long or very fast jobs from flooding the disk while still
-//! leaving a record of what ran, when, and with which result.
+//! leaving a record of what ran, when, and with which result. Writes run on a small background
+//! thread so a slow or locked log file cannot stall the interface, and the file rotates to one
+//! backup (`actions.log.1`) before it grows past `MAX_LOG_BYTES`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cpui::Waker;
+
 use crate::clock::{self, LocalNow};
+
+/// Maximum size of the current `actions.log` before it is rotated to `actions.log.1`.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+/// Maximum number of queued lines before the UI thread refuses more without blocking.
+const QUEUE_CAPACITY: usize = 64;
 
 /// Where the action log lives: next to `settings.ini` in the application data directory.
 pub fn file_path() -> PathBuf {
     crate::config::Settings::file_path().with_file_name("actions.log")
 }
 
-/// Appends one timestamped line, creating the log directory when needed.
+/// Appends one timestamped line, creating the log directory when needed. Rotates the current
+/// file to `<path>.1` when adding the line would exceed [`MAX_LOG_BYTES`].
 pub fn append_line(path: &Path, message: &str) -> io::Result<()> {
+    append_line_with_limit(path, message, MAX_LOG_BYTES)
+}
+
+fn append_line_with_limit(path: &Path, message: &str, limit: u64) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
+
+    let line = format!("{} {message}\n", timestamp());
+    match fs::metadata(path) {
+        Ok(metadata)
+            if metadata.len() > 0 && metadata.len().saturating_add(line.len() as u64) > limit =>
+        {
+            rotate(path)?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{} {message}", timestamp())
+    file.write_all(line.as_bytes())
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+fn rotate(path: &Path) -> io::Result<()> {
+    let backup = backup_path(path);
+    match fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::rename(path, &backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 /// Quotes a value for a log line so paths and error messages containing spaces, quotes or line
@@ -44,6 +97,134 @@ pub fn quote(value: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[derive(Debug)]
+enum Command {
+    Line(String),
+    #[cfg(test)]
+    Flush(Sender<()>),
+}
+
+/// Background writer owned by the interface. Log lines are queued in order on the UI thread;
+/// the worker writes them and reports each outcome back so the UI can show a write failure.
+pub struct ActionLog {
+    path: PathBuf,
+    commands: Option<mpsc::SyncSender<Command>>,
+    results: Receiver<Result<(), String>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    worker: Option<JoinHandle<()>>,
+    spawn_error: Option<String>,
+}
+
+impl ActionLog {
+    pub fn new(path: PathBuf) -> Self {
+        let (command_sender, commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        let (result_sender, results) = mpsc::channel();
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let worker_path = path.clone();
+        let worker_waker = Arc::clone(&waker);
+
+        let spawned = thread::Builder::new()
+            .name("auto-mouse-action-log".to_owned())
+            .spawn(move || {
+                while let Ok(command) = commands.recv() {
+                    match command {
+                        Command::Line(message) => {
+                            let result = append_line(&worker_path, &message)
+                                .map_err(|error| error.to_string());
+                            let _ = result_sender.send(result);
+                            if let Ok(waker) = worker_waker.lock()
+                                && let Some(waker) = waker.as_ref()
+                            {
+                                waker.wake();
+                            }
+                        }
+                        #[cfg(test)]
+                        Command::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+
+        match spawned {
+            Ok(worker) => Self {
+                path,
+                commands: Some(command_sender),
+                results,
+                waker,
+                worker: Some(worker),
+                spawn_error: None,
+            },
+            Err(error) => Self {
+                path,
+                commands: None,
+                results,
+                waker,
+                worker: None,
+                spawn_error: Some(error.to_string()),
+            },
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Sets the waker used to wake the UI when a background write finishes.
+    pub fn set_waker(&self, waker: Waker) {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+
+    /// Queues one line in order. An error here means the writer could not even accept the line;
+    /// write failures for accepted lines arrive through [`Self::take_results`].
+    pub fn append(&self, message: impl Into<String>) -> Result<(), String> {
+        if let Some(error) = &self.spawn_error {
+            return Err(error.clone());
+        }
+        let Some(commands) = &self.commands else {
+            return Err("the log writer is unavailable".to_owned());
+        };
+        match commands.try_send(Command::Line(message.into())) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err("the action log queue is full".to_owned()),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err("the action log writer stopped".to_owned())
+            }
+        }
+    }
+
+    /// Drains completed write outcomes since the last call, in write order.
+    pub fn take_results(&self) -> Vec<Result<(), String>> {
+        self.results.try_iter().collect()
+    }
+
+    /// Waits until all lines queued before this call have been written. Mostly useful for tests
+    /// and deterministic shutdown; dropping the writer also drains its queue.
+    #[cfg(test)]
+    pub fn flush(&self) {
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        let (done_sender, done) = mpsc::channel();
+        if commands.send(Command::Flush(done_sender)).is_ok() {
+            let _ = done.recv();
+        }
+    }
+}
+
+impl Drop for ActionLog {
+    fn drop(&mut self) {
+        // Dropping the sender closes the queue; the worker drains every line already queued
+        // before exiting, and joining waits for that final flush.
+        self.commands.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn timestamp() -> String {
@@ -122,6 +303,47 @@ mod tests {
         assert!(lines[0].ends_with(" job started mode=left-click"));
         assert!(lines[1].ends_with(" job finished completed=3"));
         assert!(lines.iter().all(|line| line.len() > 24));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_log_rotates_to_one_backup_before_exceeding_the_limit() {
+        let path = unique_path("action-log-rotate");
+        let message = "job finished completed=1234567890";
+        // One timestamped line is 58 bytes, so the first line fits and the second rotates.
+        let limit = 70;
+        append_line_with_limit(&path, message, limit).unwrap();
+        append_line_with_limit(&path, message, limit).unwrap();
+
+        let backup = backup_path(&path);
+        let current = fs::read_to_string(&path).unwrap();
+        let previous = fs::read_to_string(&backup).unwrap();
+        assert_eq!(current.lines().count(), 1);
+        assert_eq!(previous.lines().count(), 1);
+        assert!(current.trim_end().ends_with(message));
+        assert!(previous.trim_end().ends_with(message));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn queued_lines_are_written_in_order_by_the_background_writer() {
+        let path = unique_path("action-log-async");
+        let log = ActionLog::new(path.clone());
+        log.append("job started mode=left-click").unwrap();
+        log.append("job finished completed=3").unwrap();
+        log.flush();
+
+        let results = log.take_results();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(Result::is_ok));
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" job started mode=left-click"));
+        assert!(lines[1].ends_with(" job finished completed=3"));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

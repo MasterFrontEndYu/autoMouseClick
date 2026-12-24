@@ -15,6 +15,31 @@ const ENTER_DURATION: Duration = Duration::from_millis(160);
 const EXIT_DURATION: Duration = Duration::from_millis(140);
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
+/// Visual tone of a notification: errors use the danger style, while task results use success or
+/// neutral information styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationKind {
+    Error,
+    Success,
+    Info,
+}
+
+/// One queued notification, before it becomes the active one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub(crate) message: String,
+    pub(crate) kind: NotificationKind,
+}
+
+impl Notice {
+    pub(crate) fn new(message: impl Into<String>, kind: NotificationKind) -> Self {
+        Self {
+            message: message.into(),
+            kind,
+        }
+    }
+}
+
 /// Where the notification sits in window logical pixels.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Geometry {
@@ -31,6 +56,7 @@ pub(crate) struct Geometry {
 #[derive(Debug)]
 pub(crate) struct Notification {
     pub(crate) message: String,
+    pub(crate) kind: NotificationKind,
     shown_at: Duration,
     deadline: Duration,
     closing_at: Option<Duration>,
@@ -45,9 +71,10 @@ struct Motion {
 }
 
 impl Notification {
-    fn new(message: String, now: Duration) -> Self {
+    fn new(message: String, kind: NotificationKind, now: Duration) -> Self {
         Self {
             message,
+            kind,
             shown_at: now,
             deadline: now + DISPLAY_DURATION,
             closing_at: None,
@@ -100,16 +127,16 @@ impl Notification {
 pub(crate) fn show(
     ui: &mut Ui<'_>,
     active: &mut Option<Notification>,
-    pending: &mut VecDeque<String>,
+    pending: &mut VecDeque<Notice>,
     geometry: Geometry,
 ) {
     let now = ui.elapsed();
     loop {
         if active.is_none() {
-            let Some(message) = pending.pop_front() else {
+            let Some(notice) = pending.pop_front() else {
                 return;
             };
-            *active = Some(Notification::new(message, now));
+            *active = Some(Notification::new(notice.message, notice.kind, now));
         }
         let notification = active.as_mut().expect("just promoted a notification");
         notification.advance(now);
@@ -119,7 +146,13 @@ pub(crate) fn show(
         }
 
         let motion = notification.motion(now, geometry.slide);
-        let dismissed = draw(ui, &notification.message, motion, geometry);
+        let dismissed = draw(
+            ui,
+            &notification.message,
+            notification.kind,
+            motion,
+            geometry,
+        );
         if dismissed && !notification.closing() {
             // The fade-out starts on the next frame, so the click is visible before it leaves.
             notification.closing_at = Some(now);
@@ -133,8 +166,19 @@ pub(crate) fn show(
     }
 }
 
-fn draw(ui: &mut Ui<'_>, message: &str, motion: Motion, geometry: Geometry) -> bool {
+fn draw(
+    ui: &mut Ui<'_>,
+    message: &str,
+    kind: NotificationKind,
+    motion: Motion,
+    geometry: Geometry,
+) -> bool {
     let theme = ui.theme();
+    let (icon, icon_color) = match kind {
+        NotificationKind::Error => (IconName::Error, theme.danger),
+        NotificationKind::Success => (IconName::Success, theme.success),
+        NotificationKind::Info => (IconName::Info, theme.accent),
+    };
     let mut dismissed = false;
     ui.container(
         Style::column()
@@ -157,7 +201,7 @@ fn draw(ui: &mut Ui<'_>, message: &str, motion: Motion, geometry: Geometry) -> b
             .px(14)
             .py(11)
             .children(|ui| {
-                ui.icon(IconName::Error).size(18).text_color(theme.danger);
+                ui.icon(icon).size(18).text_color(icon_color);
                 ui.container(Style::column().w_fill()).children(|ui| {
                     ui.text(message)
                         .text_size(theme.font_size)
@@ -185,7 +229,11 @@ mod tests {
 
     #[test]
     fn a_notification_enters_and_closes_six_seconds_after_it_was_shown() {
-        let mut notification = Notification::new("Something failed".to_owned(), Duration::ZERO);
+        let mut notification = Notification::new(
+            "Something failed".to_owned(),
+            NotificationKind::Error,
+            Duration::ZERO,
+        );
         assert_eq!(notification.deadline, Duration::from_secs(6));
 
         let start = notification.motion(Duration::ZERO, 20.0);
@@ -212,7 +260,11 @@ mod tests {
 
     #[test]
     fn closing_by_hand_uses_the_same_short_exit_animation() {
-        let mut notification = Notification::new("Dismiss me".to_owned(), Duration::ZERO);
+        let mut notification = Notification::new(
+            "Dismiss me".to_owned(),
+            NotificationKind::Error,
+            Duration::ZERO,
+        );
         let clicked_at = Duration::from_secs(1);
         notification.closing_at = Some(clicked_at);
         assert!(notification.closing());

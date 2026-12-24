@@ -69,6 +69,10 @@ impl ConfigPanel {
         if recorder.is_recording() {
             match recorder.handle_input(ui.input()) {
                 RecordEvent::Cancelled(previous) => config.hotkey = previous,
+                RecordEvent::Interrupted(previous, error) => {
+                    config.hotkey = previous;
+                    notice = Some(error);
+                }
                 RecordEvent::Recorded(combo) => config.hotkey = Hotkey::Custom(combo),
                 _ => {}
             }

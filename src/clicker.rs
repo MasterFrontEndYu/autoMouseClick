@@ -105,32 +105,37 @@ impl ClickTask {
 /// What a finished worker tells the interface thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobReport {
-    /// Successful units of work: clicks/notches for built-in modes, or executed script
-    /// commands (including waits and moves) for Custom.
+    /// The mode the job ran in; the interface uses it to word its completion notice correctly.
+    pub mode: ScriptMode,
+    /// Successful units of work: clicks/notches for built-in modes, executed script commands
+    /// (including waits and moves) for Custom, or one program launch.
     pub completed: u32,
     pub cancelled: bool,
     pub error: Option<String>,
 }
 
 impl JobReport {
-    fn finished(completed: u32) -> Self {
+    fn finished(mode: ScriptMode, completed: u32) -> Self {
         Self {
+            mode,
             completed,
             cancelled: false,
             error: None,
         }
     }
 
-    fn cancelled(completed: u32) -> Self {
+    fn cancelled(mode: ScriptMode, completed: u32) -> Self {
         Self {
+            mode,
             completed,
             cancelled: true,
             error: None,
         }
     }
 
-    fn failed(completed: u32, error: impl Into<String>) -> Self {
+    fn failed(mode: ScriptMode, completed: u32, error: impl Into<String>) -> Self {
         Self {
+            mode,
             completed,
             cancelled: false,
             error: Some(error.into()),
@@ -139,6 +144,7 @@ impl JobReport {
 }
 
 struct Job {
+    mode: ScriptMode,
     /// Dropping this sender turns the worker's `recv_timeout` into a cancellation. It also
     /// wakes a worker sleeping on the next click or on a future scheduled time.
     cancel: Option<Sender<()>>,
@@ -186,6 +192,7 @@ impl Automation {
 
         let mut task = ClickTask::from_config(config)?;
         task.start_delay = delay;
+        let mode = task.mode;
 
         let (cancel, cancel_rx) = mpsc::channel::<()>();
         let events = self
@@ -207,6 +214,7 @@ impl Automation {
             })?;
 
         self.job = Some(Job {
+            mode,
             cancel: Some(cancel),
             thread: Some(thread),
         });
@@ -237,27 +245,53 @@ impl Automation {
         // the app stuck in the "running" state. The normal report is sent before the thread
         // finishes, so checking the channel again after seeing a finished thread avoids a race.
         if reports.is_empty()
-            && self
-                .job
-                .as_ref()
-                .and_then(|job| job.thread.as_ref())
-                .is_some_and(JoinHandle::is_finished)
+            && let Some(job) = self.job.as_ref()
+            && job.thread.as_ref().is_some_and(JoinHandle::is_finished)
         {
             let late = self
                 .events
                 .as_ref()
                 .and_then(|events| events.try_recv().ok());
-            reports.push(
-                late.unwrap_or_else(|| {
-                    JobReport::failed(0, t!("error-worker-stopped").to_string())
-                }),
-            );
+            reports.push(late.unwrap_or_else(|| {
+                JobReport::failed(job.mode, 0, t!("error-worker-stopped").to_string())
+            }));
         }
 
         if reports.is_empty() {
             return None;
         }
         self.finish_job();
+        reports.pop()
+    }
+
+    /// Cancels an active job, waits for its worker to finish, and returns its final report.
+    /// Used at application shutdown so a running job still gets its stop line in the action log.
+    pub fn shutdown(&mut self) -> Option<JobReport> {
+        let mut reports = Vec::new();
+        if let Some(events) = self.events.as_ref() {
+            while let Ok(report) = events.try_recv() {
+                reports.push(report);
+            }
+        }
+        if let Some(mut job) = self.job.take() {
+            let mode = job.mode;
+            drop(job.cancel.take());
+            if let Some(thread) = job.thread.take() {
+                let _ = thread.join();
+            }
+            if let Some(events) = self.events.as_ref() {
+                while let Ok(report) = events.try_recv() {
+                    reports.push(report);
+                }
+            }
+            if reports.is_empty() {
+                reports.push(JobReport::failed(
+                    mode,
+                    0,
+                    t!("error-worker-stopped").to_string(),
+                ));
+            }
+        }
         reports.pop()
     }
 
@@ -273,13 +307,8 @@ impl Automation {
 
 impl Drop for Automation {
     fn drop(&mut self) {
-        if let Some(mut job) = self.job.take() {
-            // Dropping the sender cancels, and joining gives a held button time to be released.
-            drop(job.cancel.take());
-            if let Some(thread) = job.thread.take() {
-                let _ = thread.join();
-            }
-        }
+        // Dropping the sender cancels, and joining gives a held button time to be released.
+        let _ = self.shutdown();
     }
 }
 
@@ -322,24 +351,25 @@ fn execute(task: ClickTask, cancel: &Receiver<()>) -> JobReport {
 }
 
 fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -> JobReport {
+    let mode = task.mode;
     // A button start waits three seconds; a hotkey start has start_delay == zero. Check for
     // cancellation after every wait, including zero-length waits, before dispatching an action.
     if !wait_for(cancel, task.start_delay) || is_cancelled(cancel) {
-        return JobReport::cancelled(0);
+        return JobReport::cancelled(mode, 0);
     }
 
     // The schedule is absolute wall-clock time. Waiting rechecks the local clock periodically, so
     // a passed schedule, a DST change, a manual clock change or waking from sleep is picked up
     // without staying anchored to a stale monotonic deadline.
     if !wait_for_schedule(cancel, task.schedule) || is_cancelled(cancel) {
-        return JobReport::cancelled(0);
+        return JobReport::cancelled(mode, 0);
     }
 
     if is_cancelled(cancel) {
-        return JobReport::cancelled(0);
+        return JobReport::cancelled(mode, 0);
     }
 
-    match task.mode {
+    match mode {
         ScriptMode::LeftClick => {
             run_repeated(backend, Repeat::Click(MouseButton::Left), &task, cancel)
         }
@@ -352,20 +382,20 @@ fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -
         ScriptMode::RightHold => run_hold(backend, MouseButton::Right, cancel),
         ScriptMode::LaunchProgram => {
             if is_cancelled(cancel) {
-                return JobReport::cancelled(0);
+                return JobReport::cancelled(mode, 0);
             }
             match backend.launch_program(task.program_path.trim()) {
-                Ok(()) => JobReport::finished(1),
-                Err(error) => JobReport::failed(0, error),
+                Ok(()) => JobReport::finished(mode, 1),
+                Err(error) => JobReport::failed(mode, 0, error),
             }
         }
         ScriptMode::Custom => {
             if is_cancelled(cancel) {
-                return JobReport::cancelled(0);
+                return JobReport::cancelled(mode, 0);
             }
             match task.script.as_ref() {
                 Some(script) => run_script(backend, script, cancel),
-                None => JobReport::failed(0, t!("error-script-not-loaded").to_string()),
+                None => JobReport::failed(mode, 0, t!("error-script-not-loaded").to_string()),
             }
         }
     }
@@ -399,7 +429,7 @@ fn run_repeated(
 
     for index in 0..task.count {
         if is_cancelled(cancel) {
-            return JobReport::cancelled(completed);
+            return JobReport::cancelled(task.mode, completed);
         }
         if let Err(error) = action.send(backend, &mut held) {
             let error = match held.release_all().err() {
@@ -411,7 +441,7 @@ fn run_repeated(
                 .to_string(),
                 None => error,
             };
-            return JobReport::failed(completed, error);
+            return JobReport::failed(task.mode, completed, error);
         }
         completed += 1;
 
@@ -419,37 +449,47 @@ fn run_repeated(
         if index + 1 < task.count {
             let delay = task.next_delay(&mut rng);
             if !wait_for(cancel, delay) || is_cancelled(cancel) {
-                return JobReport::cancelled(completed);
+                return JobReport::cancelled(task.mode, completed);
             }
         }
     }
 
     if let Err(error) = held.release_all() {
-        return JobReport::failed(completed, error);
+        return JobReport::failed(task.mode, completed, error);
     }
-    JobReport::finished(completed)
+    JobReport::finished(task.mode, completed)
 }
 
 /// Press and hold until stopped, then always release. Like the original tool, a long press runs
 /// until Stop is pressed; the click count and interval do not apply to this mode.
 fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -> JobReport {
+    let mode = if button == MouseButton::Left {
+        ScriptMode::LeftHold
+    } else {
+        ScriptMode::RightHold
+    };
     if is_cancelled(cancel) {
-        return JobReport::cancelled(0);
+        return JobReport::cancelled(mode, 0);
     }
 
     let mut held = HeldButtons::new(backend);
     if let Err(error) = held.press(button) {
-        return JobReport::failed(0, error);
+        return JobReport::failed(mode, 0, error);
     }
 
     // The controller cancels by dropping the sender; no value is ever sent on this channel.
     let _ = cancel.recv();
 
     match held.release(button) {
-        Ok(()) => JobReport::cancelled(0),
+        Ok(()) => JobReport::cancelled(mode, 0),
         Err(error) => {
             let error = held.release_all().err().unwrap_or(error);
-            JobReport::failed(0, t!("error-release-button", detail = error).to_string())
+            JobReport {
+                mode,
+                completed: 0,
+                cancelled: true,
+                error: Some(t!("error-release-button", detail = error).to_string()),
+            }
         }
     }
 }
@@ -461,6 +501,7 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
 fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> JobReport {
     let mut held = HeldButtons::new(backend);
     let mut completed = 0u32;
+    let mode = ScriptMode::Custom;
     let outcome = run_steps(script.steps(), backend, cancel, &mut held, &mut completed);
 
     let unfinished = held.any();
@@ -469,16 +510,18 @@ fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> 
         Ok(()) => {
             if let Some(error) = release_error {
                 JobReport::failed(
+                    mode,
                     completed,
                     t!("error-release-held-button", detail = error).to_string(),
                 )
             } else if unfinished {
-                JobReport::failed(completed, t!("error-script-ends-held").to_string())
+                JobReport::failed(mode, completed, t!("error-script-ends-held").to_string())
             } else {
-                JobReport::finished(completed)
+                JobReport::finished(mode, completed)
             }
         }
         Err(ScriptStop::Cancelled) => JobReport {
+            mode,
             completed,
             cancelled: true,
             error: release_error
@@ -494,7 +537,7 @@ fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> 
                 .to_string(),
                 None => error,
             };
-            JobReport::failed(completed, error)
+            JobReport::failed(mode, completed, error)
         }
     }
 }
@@ -1321,10 +1364,31 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_cancels_a_waiting_job_and_returns_its_report() {
+        let mut automation = Automation::new();
+        let config = ClickConfig::default();
+        let expected_mode = config.script_mode;
+        automation
+            .start(&config, Waker::new(|| {}), Duration::from_secs(3_600))
+            .unwrap();
+        assert!(automation.is_active());
+
+        let report = automation
+            .shutdown()
+            .expect("shutdown should return the cancelled job's report");
+        assert!(!automation.is_active());
+        assert_eq!(report.mode, expected_mode);
+        assert_eq!(report.completed, 0);
+        assert!(report.cancelled);
+        assert!(report.error.is_none());
+    }
+
+    #[test]
     fn poll_recovers_when_a_worker_exits_without_reporting() {
         let mut automation = Automation::new();
         let thread = thread::spawn(|| {});
         automation.job = Some(Job {
+            mode: ScriptMode::LeftClick,
             cancel: None,
             thread: Some(thread),
         });
