@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
@@ -35,6 +33,14 @@ const FORM_ROW_GAP: f32 = 12.0;
 /// divider in `main` separates the form from the window header.
 pub struct ConfigPanel;
 
+/// What the form reports back to the main window after one frame.
+pub struct PanelResponse {
+    pub start_clicked: bool,
+    /// An error raised while starting the recorder, routed through the main notice queue so
+    /// repeated failures are deduplicated with every other notification.
+    pub notice: Option<String>,
+}
+
 impl ConfigPanel {
     /// Draws the form and returns whether its Start/Stop button was clicked this frame.
     pub fn show(
@@ -43,10 +49,10 @@ impl ConfigPanel {
         recorder: &mut HotkeyRecorder,
         running: bool,
         hotkey_unavailable: bool,
-        notices: &mut VecDeque<String>,
-    ) -> bool {
+    ) -> PanelResponse {
         let theme = ui.theme();
         let mut start_clicked = false;
+        let mut notice = None;
 
         // Losing focus (Alt+Tab, another app, etc.) cancels recording and restores the previous
         // hotkey instead of continuing to capture global key presses in the background.
@@ -212,7 +218,7 @@ impl ConfigPanel {
                                         recorder.start_with_capture(hotkey_before, ui.waker())
                                 {
                                     config.hotkey = hotkey_before;
-                                    notices.push_back(error);
+                                    notice = Some(error);
                                 }
 
                                 let recording = recorder.is_recording();
@@ -271,7 +277,10 @@ impl ConfigPanel {
                 });
             }
         });
-        start_clicked
+        PanelResponse {
+            start_clicked,
+            notice,
+        }
     }
 }
 

@@ -10,7 +10,7 @@ const LANGUAGE_SWITCH_WIDTH: f32 = 62.0;
 ///
 /// Dragging is implemented on the title area itself instead of `Container::drag_window`, so a
 /// double click does not maximize the window.
-pub fn show(ui: &mut Ui<'_>, theme: &Theme) {
+pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) {
     ui.container(
         Style::row()
             .w_fill()
@@ -53,6 +53,13 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme) {
         }
 
         ui.row().gap(2).items_center().children(|ui| {
+            if let Some(error) = save_error {
+                ui.icon(IconName::Alert)
+                    .size(16)
+                    .text_color(theme.warning)
+                    .tooltip(error);
+            }
+
             if ui
                 .button(i18n::switch_label())
                 .ghost()

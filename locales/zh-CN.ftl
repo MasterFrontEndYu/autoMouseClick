@@ -20,7 +20,8 @@ hotkey-recording = 按 Ctrl 或 Alt（可加 Shift）+ 主键（Esc 取消）
 hotkey-needs-modifier = 需包含 Ctrl 或 Alt（Esc 取消）
 hotkey-unsupported = 不支持该按键，请换一个组合
 hotkey-unavailable = 快捷键 { $hotkey } 未注册，请更换或点击{ $action }重试
-save-retrying = 设置尚未保存，正在自动重试…
+job-finished = 任务已完成，共执行 { $count } 次动作。
+job-stopped = 任务已停止，共执行 { $count } 次动作。
 
 mode-left-click = 左键
 mode-right-click = 右键
@@ -106,3 +107,4 @@ error-hotkey-thread-stopped = 快捷键线程在注册前就退出了。
 error-hotkey-register = 快捷键 { $combo } 注册失败（可能已被其他程序占用）：{ $detail }
 error-start-recorder-thread = 无法启动按键录制线程：{ $detail }
 error-save-settings = 无法保存设置：{ $detail }
+error-log-actions = 无法写入动作日志 “{ $path }”：{ $detail }

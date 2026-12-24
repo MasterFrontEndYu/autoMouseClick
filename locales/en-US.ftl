@@ -20,7 +20,14 @@ hotkey-recording = Press Ctrl or Alt (optionally with Shift) + a key (Esc cancel
 hotkey-needs-modifier = Must include Ctrl or Alt (Esc cancels)
 hotkey-unsupported = Key not supported; try another combination
 hotkey-unavailable = Hotkey { $hotkey } is not registered; change it or press { $action } to retry
-save-retrying = Settings are not saved yet; retrying automatically…
+job-finished = { $count ->
+    [one] Task finished: { $count } action completed.
+   *[other] Task finished: { $count } actions completed.
+}
+job-stopped = { $count ->
+    [one] Task stopped after { $count } action.
+   *[other] Task stopped after { $count } actions.
+}
 
 mode-left-click = Left click
 mode-right-click = Right click
@@ -109,3 +116,4 @@ error-hotkey-thread-stopped = The hotkey thread stopped before registering its k
 error-hotkey-register = Hotkey { $combo } could not be registered (it may already be used by another app): { $detail }
 error-start-recorder-thread = Could not start the key recording thread: { $detail }
 error-save-settings = Could not save settings: { $detail }
+error-log-actions = Could not write the action log "{ $path }": { $detail }

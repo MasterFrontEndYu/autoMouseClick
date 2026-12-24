@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod action_log;
 mod calendar_popup;
 mod clicker;
 mod clock;
@@ -15,15 +16,15 @@ mod theme;
 mod title_bar;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, Options, Style, TextScale, Ui, Waker, t};
 
-use crate::clicker::Automation;
-use crate::config::{ClickConfig, Hotkey, Settings};
+use crate::clicker::{Automation, JobReport};
+use crate::config::{ClickConfig, Hotkey, ScriptMode, Settings};
 use crate::config_panel::ConfigPanel;
 use crate::hotkey::HotkeyService;
 use crate::hotkey_record::HotkeyRecorder;
@@ -64,18 +65,27 @@ struct AutoMouseClick {
     /// Whether the selected hotkey is currently not registered. The form shows this persistently
     /// instead of continuing to advertise the key on the Start/Stop button.
     hotkey_unavailable: bool,
+    /// Whether the active job should append its finish/stop/failure line to the action log.
+    /// Captured when the job starts so toggling the checkbox mid-job cannot split one job's log.
+    job_logging: bool,
+    log_path: PathBuf,
+    /// The latest action log write failure, used to avoid repeating the same notice.
+    log_error: Option<String>,
     notices: VecDeque<String>,
     last_saved: Settings,
     /// The last settings whose save was attempted. While an attempt is waiting for its retry
     /// deadline this prevents retrying every frame; changing a setting allows an immediate try.
     last_save_attempt: Option<Settings>,
-    /// The latest save failure. It stays visible until a save succeeds or the user returns to
-    /// the already-persisted settings.
+    /// The latest save failure. The title bar keeps a warning icon while this is set, until a
+    /// save succeeds or the user returns to the already-persisted settings.
     save_error: Option<String>,
     save_retry_at: Option<Instant>,
     /// Whether one background timer is already waiting to wake us for the next save retry.
     /// There is at most one such thread, even when several edits fail before it fires.
     save_retry_pending: Arc<AtomicBool>,
+    /// Set when a retry timer thread could not be created for the current deadline. It keeps the
+    /// UI from attempting to spawn a broken timer on every frame; a new save attempt clears it.
+    save_retry_timer_failed: bool,
     /// The notification currently sliding in, staying or fading out at the card's bottom edge.
     active_notification: Option<notification::Notification>,
 }
@@ -92,12 +102,16 @@ impl AutoMouseClick {
             hotkey_working: None,
             hotkey_recorder: HotkeyRecorder::default(),
             hotkey_unavailable: false,
+            job_logging: false,
+            log_path: action_log::file_path(),
+            log_error: None,
             notices: VecDeque::new(),
             last_saved: settings,
             last_save_attempt: None,
             save_error: None,
             save_retry_at: None,
             save_retry_pending: Arc::new(AtomicBool::new(false)),
+            save_retry_timer_failed: false,
             active_notification: None,
         }
     }
@@ -129,9 +143,75 @@ impl AutoMouseClick {
             return;
         }
 
-        if let Err(error) = self.automation.start(&self.config, waker.clone(), delay) {
+        match self.automation.start(&self.config, waker.clone(), delay) {
+            Ok(()) => {
+                self.job_logging = self.config.log;
+                if self.job_logging {
+                    let line = job_start_log_line(&self.config);
+                    self.log_line(&line);
+                }
+            }
+            Err(error) => {
+                self.job_logging = false;
+                if self.config.log {
+                    let line = format!("job rejected error={}", action_log::quote(&error));
+                    self.log_line(&line);
+                }
+                self.notify(error);
+                waker.wake();
+            }
+        }
+    }
+
+    /// Appends one line to the action log, reporting a write failure through the notice queue
+    /// without repeating the same error.
+    fn log_line(&mut self, message: &str) {
+        match action_log::append_line(&self.log_path, message) {
+            Ok(()) => self.log_error = None,
+            Err(error) => {
+                let message = t!(
+                    "error-log-actions",
+                    path = self.log_path.display().to_string(),
+                    detail = error.to_string()
+                )
+                .to_string();
+                let is_new_error = self.log_error.as_deref() != Some(message.as_str());
+                self.log_error = Some(message.clone());
+                if is_new_error {
+                    eprintln!("{message}");
+                    self.notify(message);
+                }
+            }
+        }
+    }
+
+    /// Handles the worker's final report: writes the result to the action log when the job
+    /// started with logging enabled and shows a notice for completion, cancellation or failure.
+    fn handle_report(&mut self, report: JobReport) {
+        let logging = self.job_logging;
+        self.job_logging = false;
+        if let Some(error) = report.error {
+            if logging {
+                let line = format!(
+                    "job failed completed={} error={}",
+                    report.completed,
+                    action_log::quote(&error)
+                );
+                self.log_line(&line);
+            }
             self.notify(error);
-            waker.wake();
+        } else if report.cancelled {
+            if logging {
+                let line = format!("job stopped completed={}", report.completed);
+                self.log_line(&line);
+            }
+            self.notify(t!("job-stopped", count = report.completed).to_string());
+        } else {
+            if logging {
+                let line = format!("job finished completed={}", report.completed);
+                self.log_line(&line);
+            }
+            self.notify(t!("job-finished", count = report.completed).to_string());
         }
     }
 
@@ -169,31 +249,35 @@ impl AutoMouseClick {
                 }
             }
             Err(error) => {
-                // The service may have restored the previously registered key. Only report the
-                // selected hotkey as unavailable when nothing is actually registered now.
-                self.hotkey_unavailable = !service.has_active();
+                // The service may have restored the previously registered key, including the
+                // key that was suspended while recording the failed combination. Ask the
+                // service what is really registered instead of assuming the fallback worked.
+                let restored = service.active_combo().map(Hotkey::from_combo);
+                self.hotkey_unavailable = restored.is_none();
                 eprintln!("{error}");
-                if let Some(previous) = self.hotkey_working {
-                    if previous == desired {
-                        // The rollback key failed too; stop retrying every frame.
-                        self.hotkey_requested = Some(desired);
-                    } else {
-                        self.config.hotkey = previous;
-                        // The rollback was already attempted on this failure. Mark it as
-                        // tried even when nothing is registered now, so the next frame does
-                        // not immediately retry and report a second error. Clicking Start or
-                        // Stop, or changing the hotkey, clears/updates this and retries.
-                        self.hotkey_requested = Some(previous);
-                    }
+                if let Some(restored) = restored {
+                    // Show the restored key again so the selection and the Start/Stop label
+                    // match the listener that is actually running.
+                    self.hotkey_working = Some(restored);
+                    self.config.hotkey = restored;
+                    self.hotkey_requested = Some(restored);
+                    self.notify(error);
                 } else {
-                    // No previously working key to fall back to. Keep the selection visible, but
-                    // do not spam the same error every frame; the next Start/Stop click retries.
-                    self.hotkey_requested = Some(desired);
-                }
-                if self.hotkey_unavailable {
-                    // Nothing is registered now: say so in the same words as the old inline
-                    // hint, but through the bottom notice. `config.hotkey` is the selection left
-                    // after any rollback, i.e. the key the next Start/Stop click will retry.
+                    // Nothing is registered now. Keep the key the next Start/Stop click will
+                    // retry visible; when a previous selection exists, roll the form back to it
+                    // so the notice names the same key the button retries.
+                    if let Some(previous) = self.hotkey_working
+                        && previous != desired
+                    {
+                        self.config.hotkey = previous;
+                    }
+                    // Mark this selection as tried so the next frame does not immediately
+                    // retry and report a second error. Clicking Start or Stop, or changing the
+                    // hotkey, clears/updates this and retries.
+                    self.hotkey_requested = Some(self.config.hotkey);
+                    // The old fallback is no longer a working key, so a later failed selection
+                    // must not try to roll back to it.
+                    self.hotkey_working = None;
                     let action = if self.automation.is_active() {
                         t!("stop-without-hotkey")
                     } else {
@@ -208,9 +292,6 @@ impl AutoMouseClick {
                         )
                         .to_string(),
                     );
-                } else {
-                    // The previous key was restored; tell the user which registration failed.
-                    self.notify(error);
                 }
                 waker.wake();
             }
@@ -231,6 +312,7 @@ impl AutoMouseClick {
             self.last_save_attempt = None;
             self.save_error = None;
             self.save_retry_at = None;
+            self.save_retry_timer_failed = false;
             return None;
         }
         if self
@@ -245,11 +327,13 @@ impl AutoMouseClick {
         }
         self.last_save_attempt = Some(settings.clone());
         self.save_retry_at = None;
+        self.save_retry_timer_failed = false;
         match settings.save_to(path) {
             Ok(()) => {
                 self.last_saved = settings;
                 self.last_save_attempt = None;
                 self.save_error = None;
+                self.save_retry_timer_failed = false;
                 Some(Ok(()))
             }
             Err(error) => {
@@ -267,7 +351,7 @@ impl AutoMouseClick {
     }
 
     /// Saves changed settings. A failed attempt is retried after a delay even when the user makes
-    /// no further edits. Only the first occurrence of a save error becomes a toast; the form
+    /// no further edits. Only the first occurrence of a save error becomes a toast; the title bar
     /// keeps a persistent warning until the settings are safely on disk or reverted.
     fn persist(&mut self, waker: &Waker) {
         let had_error = self.save_error.is_some();
@@ -287,13 +371,14 @@ impl AutoMouseClick {
     /// is still failing pushes the deadline later, the timer already waiting is reused: when it
     /// wakes, `persist` sees that the new deadline has not arrived and arms another one for the
     /// remaining time. Recording pauses persistence and therefore arms no timer.
-    fn ensure_save_retry(&self, waker: &Waker) {
+    fn ensure_save_retry(&mut self, waker: &Waker) {
         let Some(retry_at) = self.save_retry_at else {
             return;
         };
         if self.save_error.is_none()
             || self.hotkey_recorder.is_recording()
             || self.config.hotkey == Hotkey::RecordCustom
+            || self.save_retry_timer_failed
         {
             return;
         }
@@ -312,6 +397,7 @@ impl AutoMouseClick {
             });
         if let Err(error) = spawned {
             self.save_retry_pending.store(false, Ordering::Release);
+            self.save_retry_timer_failed = true;
             eprintln!("Could not schedule a settings retry: {error}");
         }
     }
@@ -338,6 +424,7 @@ impl App for AutoMouseClick {
 
         let theme = theme::app_theme();
         let mut start_clicked = false;
+        let mut panel_notice = None;
 
         // The window itself is transparent. The card is smaller than this root so its shadow
         // has room to spread outside the card without being clipped.
@@ -380,22 +467,27 @@ impl App for AutoMouseClick {
                             .overflow_hidden(),
                     )
                     .children(|ui| {
-                        title_bar::show(ui, &theme);
+                        title_bar::show(ui, &theme, self.save_error.as_deref());
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
-                        start_clicked = ConfigPanel::show(
+                        let response = ConfigPanel::show(
                             ui,
                             &mut self.config,
                             &mut self.hotkey_recorder,
                             self.automation.is_active(),
                             self.hotkey_unavailable,
-                            &mut self.notices,
                         );
+                        start_clicked = response.start_clicked;
+                        panel_notice = response.notice;
                     });
                 });
             });
         });
+
+        if let Some(message) = panel_notice {
+            self.notify(message);
+        }
 
         let waker = ui.waker();
         if start_clicked {
@@ -428,10 +520,8 @@ impl App for AutoMouseClick {
         let waker = app.waker();
         self.sync_hotkey(waker.clone());
 
-        if let Some(report) = self.automation.poll()
-            && let Some(error) = report.error
-        {
-            self.notify(error);
+        if let Some(report) = self.automation.poll() {
+            self.handle_report(report);
             waker.wake();
         }
 
@@ -445,6 +535,38 @@ impl App for AutoMouseClick {
         }
         self.persist(&waker);
     }
+}
+
+/// One-line description of a job for the action log. The field names and mode values are stable
+/// English keys rather than localized labels, so the log file does not change with the interface
+/// language.
+fn job_start_log_line(config: &ClickConfig) -> String {
+    let mut line = format!("job started mode={}", config.script_mode.setting_value());
+    if config.uses_timing() {
+        line.push_str(&format!(
+            " interval_ms={} count={} jitter={}",
+            config.interval, config.click_count, config.random_jitter
+        ));
+    }
+    match config.script_mode {
+        ScriptMode::LaunchProgram => {
+            line.push_str(&format!(
+                " path={}",
+                action_log::quote(config.program_path.trim())
+            ));
+        }
+        ScriptMode::Custom => {
+            line.push_str(&format!(
+                " script={}",
+                action_log::quote(config.script_file.trim())
+            ));
+        }
+        _ => {}
+    }
+    if let (Some(date), Some(time)) = (config.trigger_date, config.trigger_time) {
+        line.push_str(&format!(" schedule=\"{date} {time}\""));
+    }
+    line
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -727,11 +849,128 @@ mod tests {
             .expect("the re-armed timer should wake the app");
         assert!(!app.save_retry_pending.load(Ordering::Acquire));
 
+        // A timer that failed to spawn is not attempted again every frame for the same deadline.
+        app.save_retry_timer_failed = true;
+        app.save_retry_at = Some(Instant::now() + Duration::from_millis(30));
+        app.ensure_save_retry(&waker);
+        assert!(!app.save_retry_pending.load(Ordering::Acquire));
+        assert!(wake_receiver.try_recv().is_err());
+        app.save_retry_timer_failed = false;
+
         // Recording pauses saving and therefore must not arm another timer.
         app.hotkey_recorder.start(Hotkey::F2);
         app.save_retry_at = Some(Instant::now());
         app.ensure_save_retry(&waker);
         assert!(!app.save_retry_pending.load(Ordering::Acquire));
         assert!(wake_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn job_start_lines_include_the_mode_specific_settings() {
+        let custom = ClickConfig {
+            script_mode: ScriptMode::Custom,
+            script_file: "C:\\scripts\\my script.msck".to_owned(),
+            trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
+            trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
+            ..ClickConfig::default()
+        };
+        assert_eq!(
+            job_start_log_line(&custom),
+            "job started mode=custom script=\"C:\\\\scripts\\\\my script.msck\" schedule=\"2026-12-24 09:30\""
+        );
+
+        let clicks = ClickConfig {
+            script_mode: ScriptMode::LeftClick,
+            interval: 250,
+            click_count: 10,
+            random_jitter: true,
+            trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
+            trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
+            ..ClickConfig::default()
+        };
+        assert_eq!(
+            job_start_log_line(&clicks),
+            "job started mode=left-click interval_ms=250 count=10 jitter=true schedule=\"2026-12-24 09:30\""
+        );
+    }
+
+    #[test]
+    fn completed_and_stopped_jobs_are_logged_and_notified() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir().join(unique_name("job-log"));
+        let path = root.join("actions.log");
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig {
+                log: true,
+                trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
+                trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        });
+        app.log_path = path.clone();
+
+        app.log_line(&job_start_log_line(&app.config));
+        app.job_logging = true;
+        app.handle_report(JobReport {
+            completed: 3,
+            cancelled: false,
+            error: None,
+        });
+        assert_eq!(
+            app.notices.front().map(String::as_str),
+            Some("Task finished: 3 actions completed.")
+        );
+
+        app.job_logging = true;
+        app.handle_report(JobReport {
+            completed: 1,
+            cancelled: true,
+            error: None,
+        });
+        assert_eq!(
+            app.notices.back().map(String::as_str),
+            Some("Task stopped after 1 action.")
+        );
+        assert!(!app.job_logging);
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("job started mode=left-click interval_ms="));
+        assert!(text.contains("job finished completed=3"));
+        assert!(text.contains("job stopped completed=1"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_log_write_failure_is_reported_once() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir().join(unique_name("bad-log"));
+        let blocking_file = root.join("not-a-directory");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&blocking_file, "x").unwrap();
+
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+        app.log_path = blocking_file.join("actions.log");
+
+        app.log_line("first line");
+        app.log_line("second line");
+        assert_eq!(
+            app.notices.len(),
+            1,
+            "the same log write failure should only be queued once: {:?}",
+            app.notices
+        );
+        assert!(
+            app.notices
+                .front()
+                .unwrap()
+                .starts_with("Could not write the action log")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

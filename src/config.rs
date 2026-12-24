@@ -33,7 +33,7 @@ impl ScriptMode {
         }
     }
 
-    const fn setting_value(self) -> &'static str {
+    pub(crate) const fn setting_value(self) -> &'static str {
         match self {
             Self::LeftClick => "left-click",
             Self::RightClick => "right-click",
@@ -304,6 +304,15 @@ impl Hotkey {
         })
     }
 
+    /// The selection matching a registered combination: a fixed preset when one uses the same
+    /// key, otherwise a recorded custom combination.
+    pub fn from_combo(combo: KeyCombo) -> Self {
+        HOTKEYS
+            .into_iter()
+            .find(|hotkey| hotkey.key_combo() == Some(combo))
+            .unwrap_or(Self::Custom(combo))
+    }
+
     /// The text used in the Start/Stop button. For a recorded combination this is the
     /// combination itself, e.g. `Ctrl+Alt+K`.
     pub fn display_label(self) -> String {
@@ -515,7 +524,10 @@ impl Settings {
         }
         let text = self.to_text();
         let temporary = path.with_extension("ini.tmp");
-        fs::write(&temporary, text)?;
+        if let Err(error) = fs::write(&temporary, text) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&temporary, path) {
             // Never replace a good settings file with a non-atomic copy. Keep its previous
             // contents intact, remove this attempt's temporary file and report the failure so
@@ -909,6 +921,20 @@ mod tests {
         ] {
             assert_eq!(parse_hotkey(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn hotkeys_are_recovered_from_their_registered_combination() {
+        let f5 = Hotkey::F5.key_combo().unwrap();
+        assert_eq!(Hotkey::from_combo(f5), Hotkey::F5);
+
+        let custom = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            virtual_key: 0x4B,
+        };
+        assert_eq!(Hotkey::from_combo(custom), Hotkey::Custom(custom));
     }
 
     #[test]
