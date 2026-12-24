@@ -13,6 +13,7 @@ mod mouse_input;
 mod notification;
 mod script;
 mod theme;
+mod threading;
 mod title_bar;
 
 use std::collections::VecDeque;

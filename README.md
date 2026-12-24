@@ -106,9 +106,10 @@ scroll_down 2
    在正常结束、出错、取消和 `Drop` 路径上保证释放按住的鼠标键；其状态转移复用 `ButtonState`。
 5. **`src/mouse_input.rs`**：Windows 输入。`move_to` 使用 `SetCursorPos`，点击、按下、松开和滚动
    使用 `SendInput` 包装；内置点击模式不会移动光标。
-6. **`src/hotkey.rs` / `src/hotkey_record.rs`**：全局热键监听使用独立线程的消息队列（阻塞等待消息，
-   不再轮询）和 `RegisterHotKey`；自定义快捷键录制通过 Windows 键盘状态捕获 Ctrl+Alt 等组合键，
-   并在 Windows 上按当前键盘布局显示键名。
+6. **`src/hotkey.rs` / `src/hotkey_record.rs` / `src/threading.rs`**：全局热键监听使用独立线程的消息队列
+   （阻塞等待消息，不再轮询）和 `RegisterHotKey`；自定义快捷键录制通过低级键盘钩子
+   （`WH_KEYBOARD_LL`）捕获 Ctrl+Alt 等组合键，配合键盘布局显示键名。监听线程和录制线程停止时
+   通过线程消息立即退出，最多等待 1 秒；若线程卡住则将其分离，避免界面无限阻塞。
 7. **`src/config_panel.rs` / `src/calendar_popup.rs` / `src/title_bar.rs`**：配置表单、日期弹窗和标题栏。
    不适用的控件会按模式禁用；日期弹窗使用独立小窗口以便向下展开。
 8. **`src/notification.rs`**：底部通知。负责队列、6 秒计时、滑入淡出动画和右上角关闭按钮；位置与宽度使用主窗口的卡片几何。

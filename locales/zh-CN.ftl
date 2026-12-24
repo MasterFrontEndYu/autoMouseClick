@@ -106,5 +106,7 @@ error-start-hotkey-thread = 无法启动快捷键线程：{ $detail }
 error-hotkey-thread-stopped = 快捷键线程在注册前就退出了。
 error-hotkey-register = 快捷键 { $combo } 注册失败（可能已被其他程序占用）：{ $detail }
 error-start-recorder-thread = 无法启动按键录制线程：{ $detail }
+error-recorder-thread-stopped = 按键录制线程在准备完成前就退出了。
+error-install-key-hook = 无法安装键盘监听：{ $detail }
 error-save-settings = 无法保存设置：{ $detail }
 error-log-actions = 无法写入动作日志 “{ $path }”：{ $detail }

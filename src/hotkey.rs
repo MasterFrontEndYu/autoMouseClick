@@ -12,10 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use cpui::{Waker, t};
 
 use crate::config::KeyCombo;
+
+/// How long stopping an old listener may wait before the UI gives up and detaches it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct HotkeyService {
     requested: Option<KeyCombo>,
@@ -160,13 +164,18 @@ impl HotkeyService {
 
                 // SAFETY: posting a plain stop message to a live thread has no pointer
                 // preconditions; the message queue exists before the thread reports ready.
-                unsafe {
-                    let _ =
-                        PostThreadMessageW(active.thread_id, STOP_MESSAGE, WPARAM(0), LPARAM(0));
+                if let Err(error) = unsafe {
+                    PostThreadMessageW(active.thread_id, STOP_MESSAGE, WPARAM(0), LPARAM(0))
+                } {
+                    eprintln!("Could not ask the hotkey listener to stop: {error}");
                 }
             }
-            if let Some(thread) = active.thread.take() {
-                let _ = thread.join();
+            if let Some(thread) = active.thread.take()
+                && !crate::threading::join_with_timeout(thread, STOP_TIMEOUT)
+            {
+                // Never block the UI forever on a listener that failed to shut down; it is
+                // detached and will unregister its key whenever it finally exits.
+                eprintln!("The hotkey listener did not stop within {STOP_TIMEOUT:?}; detaching it");
             }
             // A deliberate rebind or recording stop discards presses already queued by the old
             // listener, so an old key cannot toggle a job after the selection changed.

@@ -115,5 +115,7 @@ error-start-hotkey-thread = Could not start the hotkey thread: { $detail }
 error-hotkey-thread-stopped = The hotkey thread stopped before registering its key.
 error-hotkey-register = Hotkey { $combo } could not be registered (it may already be used by another app): { $detail }
 error-start-recorder-thread = Could not start the key recording thread: { $detail }
+error-recorder-thread-stopped = The key recording thread stopped before it was ready.
+error-install-key-hook = Could not install the keyboard hook: { $detail }
 error-save-settings = Could not save settings: { $detail }
 error-log-actions = Could not write the action log "{ $path }": { $detail }

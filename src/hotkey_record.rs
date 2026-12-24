@@ -2,25 +2,29 @@
 //!
 //! On Windows, Winit/CPUI can fail to deliver keys pressed with Ctrl+Alt together (the pair is
 //! treated like AltGr by the Windows keyboard stack), so those combinations never reach CPUI's
-//! `Input::shortcuts`. While recording, a small poller therefore reads the real key state with
-//! `GetAsyncKeyState`. CPUI's per-frame shortcuts remain as a fallback for input paths the poller
-//! cannot see (for example synthetic window messages).
+//! `Input::shortcuts`. While recording, a tiny capture thread therefore installs a low-level
+//! keyboard hook (`WH_KEYBOARD_LL`) and reads every main-key press with its modifier state.
+//! A hook is used instead of polling `GetAsyncKeyState` so quick taps and a modifier released
+//! right after the main key cannot slip between two polls. CPUI's per-frame shortcuts remain as a
+//! fallback for input paths the hook cannot see (for example synthetic window messages).
 //!
 //! Pure modifier presses keep the recorder waiting for a main key. Escape or losing window
 //! focus cancels and restores the previous hotkey; the caller removes the old global registration
 //! while recording is active. A recorded combination needs Ctrl or Alt plus a supported main key,
 //! so Shift-only combinations cannot capture ordinary typing.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-#[cfg(windows)]
 use std::time::Duration;
 
 use cpui::{Input, Key, KeyCode, Waker, t};
 
 use crate::config::{Hotkey, KeyCombo, is_supported_hotkey_key, named_key_virtual_key};
+
+/// How long stopping the capture thread may wait before the UI gives up and detaches it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,15 +61,32 @@ struct RawKeyEvent {
 }
 
 struct PollThread {
-    stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PollThread {
     fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+            // SAFETY: posting a plain stop message to a live capture thread with a message queue
+            // has no pointer preconditions; the queue exists before the thread reports ready.
+            if let Err(error) = unsafe {
+                PostThreadMessageW(self.thread_id, RECORDER_STOP_MESSAGE, WPARAM(0), LPARAM(0))
+            } {
+                eprintln!("Could not ask the key recorder to stop: {error}");
+            }
+        }
+        if let Some(thread) = self.thread.take()
+            && !crate::threading::join_with_timeout(thread, STOP_TIMEOUT)
+        {
+            // Never block the UI forever on a capture thread that failed to shut down; it is
+            // detached and removes its hook whenever it finally exits.
+            eprintln!("The key recorder did not stop within {STOP_TIMEOUT:?}; detaching it");
         }
     }
 }
@@ -234,79 +255,168 @@ impl HotkeyRecorder {
 
 const VK_ESCAPE: u16 = 0x1B;
 
-/// Virtual keys the recorder can display and register. The poller only looks at these codes, so
-/// modifier keys themselves never become a recorded "main key".
 #[cfg(windows)]
-fn recordable_virtual_keys() -> Vec<u16> {
-    let mut keys: Vec<u16> = (0..=u16::from(u8::MAX))
-        .filter(|virtual_key| is_supported_hotkey_key(*virtual_key))
-        .collect();
-    keys.push(VK_ESCAPE);
-    keys
+const RECORDER_STOP_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+
+/// Handed to the low-level hook callback on the capture thread. The callback has no user-data
+/// pointer, so the current thread stores its sink here while the hook is installed.
+#[cfg(windows)]
+struct HookSink {
+    sender: Sender<RawKeyEvent>,
+    waker: Waker,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static HOOK_SINK: RefCell<Option<HookSink>> = const { RefCell::new(None) };
+}
+
+/// Virtual keys the recorder can display and register. The hook only reports these codes (and
+/// Escape), so modifier keys themselves never become a recorded "main key".
+#[cfg(windows)]
+fn is_recordable_virtual_key(virtual_key: u16) -> bool {
+    is_supported_hotkey_key(virtual_key) || virtual_key == VK_ESCAPE
 }
 
 #[cfg(windows)]
 fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThread, String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
+    let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
     let thread = thread::Builder::new()
         .name("auto-mouse-key-recording".to_owned())
-        .spawn(move || {
-            use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
-            let state = |virtual_key: u16| -> u16 {
-                // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
-                unsafe { GetAsyncKeyState(i32::from(virtual_key)) as u16 }
-            };
-            let down = |virtual_key: u16| state(virtual_key) & 0x8000 != 0;
-
-            let keys = recordable_virtual_keys();
-            // Keys already held when recording starts are not a new press; wait for a transition.
-            // The baseline call also consumes any "pressed since last call" bit from before
-            // recording started.
-            let mut was_down = [false; 256];
-            for &virtual_key in &keys {
-                was_down[usize::from(virtual_key)] = down(virtual_key);
-            }
-
-            while !thread_stop.load(Ordering::Acquire) {
-                for &virtual_key in &keys {
-                    let key_state = state(virtual_key);
-                    let index = usize::from(virtual_key);
-                    let is_down = key_state & 0x8000 != 0;
-                    // The low bit is set when the key was pressed since the previous call, so
-                    // even a tap released between two polls is still reported.
-                    let pressed_since = key_state & 0x0001 != 0;
-                    let newly_pressed = pressed_since || (is_down && !was_down[index]);
-                    was_down[index] = is_down;
-                    if !newly_pressed {
-                        continue;
-                    }
-
-                    let event = RawKeyEvent {
-                        virtual_key,
-                        ctrl: down(0x11),  // VK_CONTROL
-                        alt: down(0x12),   // VK_MENU
-                        shift: down(0x10), // VK_SHIFT
-                    };
-                    let _ = sender.send(event);
-                    waker.wake();
-                    if virtual_key == VK_ESCAPE {
-                        return;
-                    }
-                }
-                // Polling only runs while the user is recording a combination.
-                thread::sleep(Duration::from_millis(5));
-            }
-        })
+        .spawn(move || capture_keys(sender, waker, ready_sender))
         .map_err(|error| {
             t!("error-start-recorder-thread", detail = error.to_string()).to_string()
         })?;
 
-    Ok(PollThread {
-        stop,
-        thread: Some(thread),
-    })
+    match ready.recv() {
+        Ok(Ok(thread_id)) => Ok(PollThread {
+            thread_id,
+            thread: Some(thread),
+        }),
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(t!("error-recorder-thread-stopped").to_string())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, ready: Sender<Result<u32, String>>) {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL,
+    };
+
+    // Create the thread's message queue first so the hook can deliver callbacks immediately and
+    // the UI can post the stop message as soon as the thread reports its id.
+    let mut message = MSG::default();
+    // SAFETY: `message` is valid for the call and no window is needed to create a thread queue.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+
+    HOOK_SINK.with(|sink| {
+        *sink.borrow_mut() = Some(HookSink { sender, waker });
+    });
+
+    let installed = unsafe { GetModuleHandleW(None) }.and_then(|module| {
+        // SAFETY: the callback lives in this module and the thread owns a message queue.
+        unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(keyboard_hook),
+                Some(HINSTANCE(module.0)),
+                0,
+            )
+        }
+    });
+    let hook = match installed {
+        Ok(hook) => hook,
+        Err(error) => {
+            HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
+            let _ = ready.send(Err(t!(
+                "error-install-key-hook",
+                detail = error.to_string()
+            )
+            .to_string()));
+            return;
+        }
+    };
+
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let _ = ready.send(Ok(thread_id));
+
+    loop {
+        // SAFETY: `message` is a valid MSG and this thread owns the queue the hook posts to.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 == 0 || result.0 == -1 {
+            break;
+        }
+        if message.message == RECORDER_STOP_MESSAGE {
+            break;
+        }
+    }
+
+    HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
+    // SAFETY: unhooking from the thread that installed the hook.
+    unsafe {
+        let _ = UnhookWindowsHookEx(hook);
+    }
+}
+
+/// Low-level keyboard hook callback. It reports each recordable main-key press together with
+/// the modifier state at that exact moment, so a modifier released right afterwards cannot turn
+/// a recorded combination into a plain key.
+#[cfg(windows)]
+unsafe extern "system" fn keyboard_hook(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+
+    if code >= 0 {
+        let message = wparam.0 as u32;
+        if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+            // SAFETY: for a low-level keyboard hook with code >= 0, lparam points to a valid
+            // KBDLLHOOKSTRUCT for the duration of this callback.
+            let keyboard = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            if let Ok(virtual_key) = u16::try_from(keyboard.vkCode)
+                && is_recordable_virtual_key(virtual_key)
+            {
+                let down = |key: i32| -> bool {
+                    // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
+                    unsafe { (GetAsyncKeyState(key) as u16) & 0x8000 != 0 }
+                };
+                let event = RawKeyEvent {
+                    virtual_key,
+                    ctrl: down(0x11),  // VK_CONTROL
+                    alt: down(0x12),   // VK_MENU
+                    shift: down(0x10), // VK_SHIFT
+                };
+                let _ = HOOK_SINK.try_with(|sink| {
+                    if let Some(sink) = sink.borrow().as_ref() {
+                        let _ = sink.sender.send(event);
+                        sink.waker.wake();
+                    }
+                });
+            }
+        }
+    }
+
+    // SAFETY: forward the unmodified event to the next hook in the chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 fn virtual_key(key: KeyCode) -> Option<u16> {
@@ -549,12 +659,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn key_poller_watches_main_keys_but_never_modifier_keys() {
-        let keys = recordable_virtual_keys();
-        assert!(keys.contains(&0x4B)); // K
-        assert!(keys.contains(&VK_ESCAPE));
+        assert!(is_recordable_virtual_key(0x4B)); // K
+        assert!(is_recordable_virtual_key(VK_ESCAPE));
         for modifier in [0x10, 0x11, 0x12, 0x5B, 0x5C] {
-            assert!(!keys.contains(&modifier));
+            assert!(!is_recordable_virtual_key(modifier));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_thread_installs_the_hook_and_stops_on_request() {
+        let mut recorder = HotkeyRecorder::default();
+        recorder
+            .start_with_capture(Hotkey::F1, Waker::new(|| {}))
+            .unwrap();
+        assert!(recorder.is_recording());
+        assert!(recorder.poller.is_some());
+
+        // Cancelling finishes the recording, which posts the stop message and joins the thread.
+        assert_eq!(recorder.cancel(), Some(Hotkey::F1));
+        assert!(!recorder.is_recording());
+        assert!(recorder.poller.is_none());
     }
 
     #[cfg(windows)]
