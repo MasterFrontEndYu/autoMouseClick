@@ -19,7 +19,7 @@ hotkey-recording-button = 请按组合键
 hotkey-recording = 按 Ctrl 或 Alt（可加 Shift）+ 主键（Esc 取消）
 hotkey-needs-modifier = 需包含 Ctrl 或 Alt（Esc 取消）
 hotkey-unsupported = 不支持该按键，请换一个组合
-hotkey-unavailable = 快捷键 { $hotkey } 未注册，请更换或点击开始重试
+hotkey-unavailable = 快捷键 { $hotkey } 未注册，请更换或点击{ $action }重试
 save-retrying = 设置尚未保存，正在自动重试…
 
 mode-left-click = 左键

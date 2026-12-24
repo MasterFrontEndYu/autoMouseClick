@@ -14,7 +14,7 @@ use cpui::{Date, Time, Waker, t};
 use crate::clock::{LocalNow, local_now};
 use crate::config::{ClickConfig, ScriptMode};
 use crate::mouse_input::{self, MouseButton, WHEEL_DELTA};
-use crate::script::{Script, Step};
+use crate::script::{ButtonState, Script, Step};
 
 /// Time given to move the pointer away after Start is clicked. The global hotkey skips it.
 pub const BUTTON_START_DELAY: Duration = Duration::from_secs(3);
@@ -527,23 +527,8 @@ fn run_steps(
             }
             Step::Click(button) => {
                 // A click presses and releases with state tracking. It would silently release a
-                // button held by an earlier *_down command without updating that state, so
-                // reject the mix.
-                if held.is_held(*button) {
-                    let name = button_name(*button);
-                    let click = format!("{name}_click");
-                    let up = format!("{name}_up");
-                    let button = button_word(*button);
-                    return Err(ScriptStop::Failed(
-                        t!(
-                            "error-click-while-held",
-                            click = click,
-                            button = button,
-                            up = up
-                        )
-                        .to_string(),
-                    ));
-                }
+                // button held by an earlier *_down command without updating that state, so the
+                // shared button-state rules reject the mix before the first half of the click.
                 held.click(*button).map_err(ScriptStop::Failed)?;
             }
             Step::Press(button) => {
@@ -584,20 +569,6 @@ fn is_cancelled(cancel: &Receiver<()>) -> bool {
     }
 }
 
-fn button_name(button: MouseButton) -> &'static str {
-    match button {
-        MouseButton::Left => "left",
-        MouseButton::Right => "right",
-    }
-}
-
-fn button_word(button: MouseButton) -> String {
-    match button {
-        MouseButton::Left => t!("button-left").to_string(),
-        MouseButton::Right => t!("button-right").to_string(),
-    }
-}
-
 /// Tracks buttons pressed by clicks or `*_down` so every exit path (normal end, cancellation or
 /// an input error) releases them. A click presses and then releases as two calls; if the release
 /// fails, the flag stays set and the cleanup paths retry the release.
@@ -605,61 +576,42 @@ fn button_word(button: MouseButton) -> String {
 /// net if the worker thread unwinds.
 struct HeldButtons<'a> {
     backend: &'a dyn Backend,
-    left: bool,
-    right: bool,
+    state: ButtonState,
 }
 
 impl<'a> HeldButtons<'a> {
     fn new(backend: &'a dyn Backend) -> Self {
         Self {
             backend,
-            left: false,
-            right: false,
+            state: ButtonState::default(),
         }
     }
 
     fn is_held(&self, button: MouseButton) -> bool {
-        match button {
-            MouseButton::Left => self.left,
-            MouseButton::Right => self.right,
-        }
-    }
-
-    fn set(&mut self, button: MouseButton, held: bool) {
-        match button {
-            MouseButton::Left => self.left = held,
-            MouseButton::Right => self.right = held,
-        }
+        self.state.is_held(button)
     }
 
     fn any(&self) -> bool {
-        self.left || self.right
+        self.state.any()
     }
 
     fn press(&mut self, button: MouseButton) -> Result<(), String> {
-        if self.is_held(button) {
-            let down = format!("{}_down", button_name(button));
-            let button = button_word(button);
-            return Err(t!("error-press-already-held", down = down, button = button).to_string());
-        }
+        let next = self.state.after_press(button)?;
         self.backend.press(button)?;
-        self.set(button, true);
+        self.state = next;
         Ok(())
     }
 
     fn release(&mut self, button: MouseButton) -> Result<(), String> {
-        if !self.is_held(button) {
-            let up = format!("{}_up", button_name(button));
-            let down = format!("{}_down", button_name(button));
-            return Err(t!("error-release-without-press", up = up, down = down).to_string());
-        }
+        let next = self.state.after_release(button)?;
         self.backend.release(button)?;
-        self.set(button, false);
+        self.state = next;
         Ok(())
     }
 
     /// A complete click as separate press and release calls, tracked across partial failure.
     fn click(&mut self, button: MouseButton) -> Result<(), String> {
+        self.state.check_click(button)?;
         self.press(button)?;
         self.release(button)
     }
@@ -672,7 +624,12 @@ impl<'a> HeldButtons<'a> {
         for button in [MouseButton::Left, MouseButton::Right] {
             if self.is_held(button) {
                 match self.backend.release(button) {
-                    Ok(()) => self.set(button, false),
+                    Ok(()) => {
+                        // Release succeeded, so dropping the held flag is infallible.
+                        if let Ok(next) = self.state.after_release(button) {
+                            self.state = next;
+                        }
+                    }
                     Err(error) => {
                         if first_error.is_none() {
                             first_error = Some(error);

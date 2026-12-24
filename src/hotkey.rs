@@ -29,6 +29,16 @@ struct Active {
     thread: Option<JoinHandle<()>>,
 }
 
+impl Active {
+    /// The listener owns the registration on its own thread and unregisters it before leaving.
+    /// A finished thread therefore means the key is no longer registered.
+    fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+}
+
 impl HotkeyService {
     pub fn new(waker: Waker) -> Self {
         let (press_sender, presses) = mpsc::channel();
@@ -46,6 +56,9 @@ impl HotkeyService {
     /// unregistered before the new one is tried. If the new key cannot be registered, the
     /// previously requested key is restored when possible.
     pub fn rebind(&mut self, combo: Option<KeyCombo>) -> Result<(), String> {
+        // A listener can end without anyone asking it to (a message-loop error, for example).
+        // Forget such a registration before the equality check below would mistake it for live.
+        self.forget_finished_listener();
         if self.requested == combo && (combo.is_none() || self.active.is_some()) {
             return Ok(());
         }
@@ -90,7 +103,20 @@ impl HotkeyService {
     /// Whether a key is currently registered with Windows. Used by the UI to decide whether a
     /// failed rebind was automatically rolled back or still needs to be tried again.
     pub fn has_active(&self) -> bool {
-        self.active.is_some()
+        self.active.as_ref().is_some_and(Active::is_running)
+    }
+
+    /// Drops the handle of a listener that ended on its own. It unregisters its key before
+    /// leaving, so nothing is active until a new listener is started.
+    fn forget_finished_listener(&mut self) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.is_running())
+        {
+            self.active = None;
+            self.requested = None;
+        }
     }
 
     /// Returns how many hotkey presses arrived since the previous call. Called from the UI thread.
@@ -232,5 +258,36 @@ fn listener(
     // Unregister from the same thread that registered, before the thread ends.
     unsafe {
         let _ = UnregisterHotKey(None, HOTKEY_ID);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_listener_is_not_mistaken_for_an_active_hotkey() {
+        let mut service = HotkeyService::new(Waker::new(|| {}));
+        let combo = KeyCombo {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            virtual_key: 0x4B,
+        };
+        let thread = std::thread::spawn(|| {});
+        while !thread.is_finished() {
+            std::thread::yield_now();
+        }
+        service.requested = Some(combo);
+        service.active = Some(Active {
+            thread_id: 0,
+            thread: Some(thread),
+        });
+
+        assert!(!service.has_active());
+        service.forget_finished_listener();
+        assert!(service.active.is_none());
+        assert!(service.requested.is_none());
     }
 }

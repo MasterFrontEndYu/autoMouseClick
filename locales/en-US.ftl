@@ -19,7 +19,7 @@ hotkey-recording-button = Press keys…
 hotkey-recording = Press Ctrl or Alt (optionally with Shift) + a key (Esc cancels)
 hotkey-needs-modifier = Must include Ctrl or Alt (Esc cancels)
 hotkey-unsupported = Key not supported; try another combination
-hotkey-unavailable = Hotkey { $hotkey } is not registered; change it or press Start to retry
+hotkey-unavailable = Hotkey { $hotkey } is not registered; change it or press { $action } to retry
 save-retrying = Settings are not saved yet; retrying automatically…
 
 mode-left-click = Left click

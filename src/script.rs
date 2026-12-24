@@ -37,10 +37,20 @@ pub enum Step {
     Repeat { times: u32, body: Vec<Step> },
 }
 
+/// Source line of one step and, for a `repeat`, the lines of the steps in its body. Kept beside
+/// the executable tree so the tree stays cheap to walk during a job while validation can still
+/// name the exact command that broke a button-state rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepLine {
+    line: usize,
+    children: Vec<StepLine>,
+}
+
 /// A parsed script. The parser guarantees at least one top-level step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     steps: Vec<Step>,
+    lines: Vec<StepLine>,
 }
 
 impl Script {
@@ -49,6 +59,7 @@ impl Script {
         // A BOM is common in files saved by Windows editors and is not part of the first command.
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut root = Vec::new();
+        let mut root_lines = Vec::new();
         let mut open_repeats: Vec<Frame> = Vec::new();
         let mut node_count = 0usize;
 
@@ -89,6 +100,7 @@ impl Script {
                     times,
                     line: line_number,
                     steps: Vec::new(),
+                    lines: Vec::new(),
                 });
                 continue;
             }
@@ -109,10 +121,15 @@ impl Script {
                 }
                 add_step(
                     &mut root,
+                    &mut root_lines,
                     &mut open_repeats,
                     Step::Repeat {
                         times: frame.times,
                         body: frame.steps,
+                    },
+                    StepLine {
+                        line: frame.line,
+                        children: frame.lines,
                     },
                     &mut node_count,
                     line_number,
@@ -123,8 +140,13 @@ impl Script {
             let step = parse_command(&parts, line_number)?;
             add_step(
                 &mut root,
+                &mut root_lines,
                 &mut open_repeats,
                 step,
+                StepLine {
+                    line: line_number,
+                    children: Vec::new(),
+                },
                 &mut node_count,
                 line_number,
             )?;
@@ -139,7 +161,10 @@ impl Script {
         if root.is_empty() {
             return Err(t!("script-no-commands").to_string());
         }
-        Ok(Self { steps: root })
+        Ok(Self {
+            steps: root,
+            lines: root_lines,
+        })
     }
 
     /// Reads and parses a script file. The returned message is suitable for the UI toast.
@@ -184,20 +209,27 @@ impl Script {
     /// a state error is reported before any input is injected. Only four held-button states are
     /// possible; once a repeat revisits one, all later iterations follow the same safe cycle.
     pub fn validate_button_state(&self) -> Result<(), String> {
-        let mut state = HeldState::default();
-        validate_steps(&self.steps, &mut state)?;
+        let mut state = ButtonState::default();
+        let mut pressed_at: [Option<usize>; 2] = [None; 2];
+        validate_steps(&self.steps, &self.lines, &mut state, &mut pressed_at)?;
         if state.any() {
-            Err(t!("error-script-ends-held").to_string())
+            // Point at the earliest press that was never released.
+            let line = pressed_at.into_iter().flatten().min().unwrap_or(1);
+            Err(line_error(line, t!("error-script-ends-held").to_string()))
         } else {
             Ok(())
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct HeldState(u8);
+/// The logical state of the two mouse buttons. Both the script pre-check and the live
+/// `HeldButtons` driver use these transitions, so their rules and error messages cannot drift
+/// apart. The methods only describe the state; the caller performs the real OS input and keeps
+/// this value only once that input succeeded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ButtonState(u8);
 
-impl HeldState {
+impl ButtonState {
     const LEFT: u8 = 1;
     const RIGHT: u8 = 2;
 
@@ -208,8 +240,12 @@ impl HeldState {
         }
     }
 
-    const fn is_held(self, button: MouseButton) -> bool {
+    pub(crate) const fn is_held(self, button: MouseButton) -> bool {
         self.0 & Self::bit(button) != 0
+    }
+
+    const fn bits(self) -> u8 {
+        self.0
     }
 
     fn set(&mut self, button: MouseButton, held: bool) {
@@ -220,48 +256,83 @@ impl HeldState {
         }
     }
 
-    const fn any(self) -> bool {
+    pub(crate) const fn any(self) -> bool {
         self.0 != 0
+    }
+
+    pub(crate) fn after_press(mut self, button: MouseButton) -> Result<Self, String> {
+        if self.is_held(button) {
+            let down = format!("{}_down", button_name(button));
+            let word = button_word(button);
+            return Err(t!("error-press-already-held", down = down, button = word).to_string());
+        }
+        self.set(button, true);
+        Ok(self)
+    }
+
+    pub(crate) fn after_release(mut self, button: MouseButton) -> Result<Self, String> {
+        if !self.is_held(button) {
+            let name = button_name(button);
+            let up = format!("{name}_up");
+            let down = format!("{name}_down");
+            return Err(t!("error-release-without-press", up = up, down = down).to_string());
+        }
+        self.set(button, false);
+        Ok(self)
+    }
+
+    pub(crate) fn check_click(self, button: MouseButton) -> Result<(), String> {
+        if self.is_held(button) {
+            let name = button_name(button);
+            let click = format!("{name}_click");
+            let up = format!("{name}_up");
+            let word = button_word(button);
+            return Err(t!(
+                "error-click-while-held",
+                click = click,
+                button = word,
+                up = up
+            )
+            .to_string());
+        }
+        Ok(())
     }
 }
 
-fn validate_steps(steps: &[Step], state: &mut HeldState) -> Result<(), String> {
-    for step in steps {
+const fn button_index(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+    }
+}
+
+fn validate_steps(
+    steps: &[Step],
+    lines: &[StepLine],
+    state: &mut ButtonState,
+    pressed_at: &mut [Option<usize>; 2],
+) -> Result<(), String> {
+    debug_assert_eq!(steps.len(), lines.len());
+    for (step, source) in steps.iter().zip(lines) {
+        let line = source.line;
         match step {
             Step::Delay(_) | Step::MoveTo { .. } | Step::Scroll { .. } => {}
             Step::Click(button) => {
-                if state.is_held(*button) {
-                    let name = button_name(*button);
-                    return Err(t!(
-                        "error-click-while-held",
-                        click = format!("{name}_click"),
-                        button = button_word(*button),
-                        up = format!("{name}_up")
-                    )
-                    .to_string());
-                }
+                state
+                    .check_click(*button)
+                    .map_err(|error| line_error(line, error))?;
             }
             Step::Press(button) => {
-                if state.is_held(*button) {
-                    return Err(t!(
-                        "error-press-already-held",
-                        down = format!("{}_down", button_name(*button)),
-                        button = button_word(*button)
-                    )
-                    .to_string());
-                }
-                state.set(*button, true);
+                *state = (*state)
+                    .after_press(*button)
+                    .map_err(|error| line_error(line, error))?;
+                pressed_at[button_index(*button)] = Some(line);
             }
             Step::Release(button) => {
-                if !state.is_held(*button) {
-                    return Err(t!(
-                        "error-release-without-press",
-                        up = format!("{}_up", button_name(*button)),
-                        down = format!("{}_down", button_name(*button))
-                    )
-                    .to_string());
-                }
-                state.set(*button, false);
+                *state = (*state)
+                    .after_release(*button)
+                    .map_err(|error| line_error(line, error))?;
+                pressed_at[button_index(*button)] = None;
             }
             Step::Repeat { times, body } => {
                 // Each iteration is a deterministic transition over at most four states. Once a
@@ -270,17 +341,17 @@ fn validate_steps(steps: &[Step], state: &mut HeldState) -> Result<(), String> {
                 let mut first_seen: [Option<u32>; 4] = [None; 4];
                 let mut iteration = 0u32;
                 while iteration < *times {
-                    let index = usize::from(state.0);
+                    let index = usize::from(state.bits());
                     if let Some(first) = first_seen[index] {
                         let cycle = (iteration - first) as usize;
                         let remaining = ((*times - iteration) as usize) % cycle;
                         for _ in 0..remaining {
-                            validate_steps(body, state)?;
+                            validate_steps(body, &source.children, state, pressed_at)?;
                         }
                         break;
                     }
                     first_seen[index] = Some(iteration);
-                    validate_steps(body, state)?;
+                    validate_steps(body, &source.children, state, pressed_at)?;
                     iteration += 1;
                 }
             }
@@ -308,6 +379,7 @@ struct Frame {
     /// Line of the `repeat` command, used when this block is left unclosed.
     line: usize,
     steps: Vec<Step>,
+    lines: Vec<StepLine>,
 }
 
 fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
@@ -380,8 +452,10 @@ fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
 
 fn add_step(
     root: &mut Vec<Step>,
+    root_lines: &mut Vec<StepLine>,
     open_repeats: &mut [Frame],
     step: Step,
+    source: StepLine,
     node_count: &mut usize,
     line_number: usize,
 ) -> Result<(), String> {
@@ -394,8 +468,10 @@ fn add_step(
     }
     if let Some(frame) = open_repeats.last_mut() {
         frame.steps.push(step);
+        frame.lines.push(source);
     } else {
         root.push(step);
+        root_lines.push(source);
     }
     Ok(())
 }
@@ -605,24 +681,32 @@ mod tests {
         for (source, expected) in [
             (
                 "left_down\nleft_down",
-                "left_down cannot run while the left button is already held.",
+                "line 2: left_down cannot run while the left button is already held.",
             ),
             (
                 "left_down\nleft_click",
-                "left_click cannot run while the left button is held. Release it with left_up first.",
+                "line 2: left_click cannot run while the left button is held. Release it with left_up first.",
             ),
-            ("left_up", "left_up has no matching left_down."),
+            ("left_up", "line 1: left_up has no matching left_down."),
             (
                 "left_down\nright_down",
-                "The script ended with a mouse button still held. Add the matching left_up or right_up.",
+                "line 1: The script ended with a mouse button still held. Add the matching left_up or right_up.",
             ),
             (
                 "repeat 1000000\n  left_down\nend",
-                "left_down cannot run while the left button is already held.",
+                "line 2: left_down cannot run while the left button is already held.",
             ),
             (
                 "repeat 5\n  left_down\n  left_up\nend\nleft_up",
-                "left_up has no matching left_down.",
+                "line 5: left_up has no matching left_down.",
+            ),
+            (
+                "repeat 2\n  left_down\n  left_click\nend",
+                "line 3: left_click cannot run while the left button is held. Release it with left_up first.",
+            ),
+            (
+                "left_down\nright_down\nright_up",
+                "line 1: The script ended with a mouse button still held. Add the matching left_up or right_up.",
             ),
         ] {
             let script = Script::parse(source).expect("syntax should still parse");

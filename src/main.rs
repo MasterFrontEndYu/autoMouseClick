@@ -9,12 +9,15 @@ mod hotkey;
 mod hotkey_record;
 mod i18n;
 mod mouse_input;
+mod notification;
 mod script;
 mod theme;
 mod title_bar;
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, Options, Style, TextScale, Ui, Waker, t};
@@ -70,6 +73,11 @@ struct AutoMouseClick {
     /// the already-persisted settings.
     save_error: Option<String>,
     save_retry_at: Option<Instant>,
+    /// Whether one background timer is already waiting to wake us for the next save retry.
+    /// There is at most one such thread, even when several edits fail before it fires.
+    save_retry_pending: Arc<AtomicBool>,
+    /// The notification currently sliding in, staying or fading out at the card's bottom edge.
+    active_notification: Option<notification::Notification>,
 }
 
 impl AutoMouseClick {
@@ -89,25 +97,37 @@ impl AutoMouseClick {
             last_save_attempt: None,
             save_error: None,
             save_retry_at: None,
+            save_retry_pending: Arc::new(AtomicBool::new(false)),
+            active_notification: None,
         }
     }
 
     fn notify(&mut self, message: impl Into<String>) {
-        self.notices.push_back(message.into());
+        let message = message.into();
+        // Retrying a failing action can produce the same message again while it is already on
+        // screen or queued; keep one copy so repeated clicks cannot build a long backlog.
+        let already_showing = self
+            .active_notification
+            .as_ref()
+            .is_some_and(|notice| notice.message == message);
+        if !already_showing && !self.notices.contains(&message) {
+            self.notices.push_back(message);
+        }
     }
 
     /// The button and the hotkey are the same switch: an idle app starts a job and an active
     /// app asks the worker to stop. Clicking the button waits three seconds; the hotkey does not.
     fn toggle(&mut self, waker: Waker, delay: Duration) {
+        // Whether this click starts or stops the job, it also gives a hotkey that failed to
+        // register earlier another chance. If it is already registered this is a no-op in
+        // `sync_hotkey`.
+        self.hotkey_requested = None;
+
         if self.automation.is_active() {
             self.automation.stop();
             waker.wake();
             return;
         }
-
-        // Give a hotkey that failed to register earlier another chance when the user presses
-        // Start. If it is already registered this is a no-op in `sync_hotkey`.
-        self.hotkey_requested = None;
 
         if let Err(error) = self.automation.start(&self.config, waker.clone(), delay) {
             self.notify(error);
@@ -119,7 +139,16 @@ impl AutoMouseClick {
     fn sync_hotkey(&mut self, waker: Waker) {
         let desired = self.config.hotkey;
         if self.hotkey_requested == Some(desired) {
-            return;
+            // A recorded custom entry is the placeholder for "no global hotkey while
+            // recording", and `hotkey_unavailable` means the last registration attempt failed
+            // and is deliberately not retried every frame. Otherwise the listener thread is
+            // expected to be alive; if it ended on its own, fall through and register again.
+            let satisfied = desired == Hotkey::RecordCustom
+                || self.hotkey_unavailable
+                || self.hotkeys.as_ref().is_some_and(HotkeyService::has_active);
+            if satisfied {
+                return;
+            }
         }
 
         let service = self
@@ -143,7 +172,7 @@ impl AutoMouseClick {
                 // The service may have restored the previously registered key. Only report the
                 // selected hotkey as unavailable when nothing is actually registered now.
                 self.hotkey_unavailable = !service.has_active();
-                self.notices.push_back(error);
+                eprintln!("{error}");
                 if let Some(previous) = self.hotkey_working {
                     if previous == desired {
                         // The rollback key failed too; stop retrying every frame.
@@ -153,13 +182,35 @@ impl AutoMouseClick {
                         // The rollback was already attempted on this failure. Mark it as
                         // tried even when nothing is registered now, so the next frame does
                         // not immediately retry and report a second error. Clicking Start or
-                        // changing the hotkey clears/updates this and retries.
+                        // Stop, or changing the hotkey, clears/updates this and retries.
                         self.hotkey_requested = Some(previous);
                     }
                 } else {
                     // No previously working key to fall back to. Keep the selection visible, but
-                    // do not spam the same error every frame; the next Start click retries.
+                    // do not spam the same error every frame; the next Start/Stop click retries.
                     self.hotkey_requested = Some(desired);
+                }
+                if self.hotkey_unavailable {
+                    // Nothing is registered now: say so in the same words as the old inline
+                    // hint, but through the bottom notice. `config.hotkey` is the selection left
+                    // after any rollback, i.e. the key the next Start/Stop click will retry.
+                    let action = if self.automation.is_active() {
+                        t!("stop-without-hotkey")
+                    } else {
+                        t!("start-without-hotkey")
+                    }
+                    .to_string();
+                    self.notify(
+                        t!(
+                            "hotkey-unavailable",
+                            hotkey = self.config.hotkey.display_label(),
+                            action = action
+                        )
+                        .to_string(),
+                    );
+                } else {
+                    // The previous key was restored; tell the user which registration failed.
+                    self.notify(error);
                 }
                 waker.wake();
             }
@@ -223,25 +274,44 @@ impl AutoMouseClick {
         let path = Settings::file_path();
         match self.persist_to(&path) {
             Some(Err(_)) => {
-                // Redraw the persistent warning; later automatic retries are already driven by
-                // the scheduled waker.
+                // Redraw the persistent warning; the retry itself is driven by the timer below.
                 waker.wake();
-                self.schedule_save_retry(waker);
             }
             _ if had_error && self.save_error.is_none() => waker.wake(),
             _ => {}
         }
+        self.ensure_save_retry(waker);
     }
 
-    fn schedule_save_retry(&self, waker: &Waker) {
+    /// Arms at most one background timer for the current retry deadline. If an edit while a save
+    /// is still failing pushes the deadline later, the timer already waiting is reused: when it
+    /// wakes, `persist` sees that the new deadline has not arrived and arms another one for the
+    /// remaining time. Recording pauses persistence and therefore arms no timer.
+    fn ensure_save_retry(&self, waker: &Waker) {
+        let Some(retry_at) = self.save_retry_at else {
+            return;
+        };
+        if self.save_error.is_none()
+            || self.hotkey_recorder.is_recording()
+            || self.config.hotkey == Hotkey::RecordCustom
+        {
+            return;
+        }
+        if self.save_retry_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let delay = retry_at.saturating_duration_since(Instant::now());
         let waker = waker.clone();
+        let pending = Arc::clone(&self.save_retry_pending);
         let spawned = std::thread::Builder::new()
             .name("auto-mouse-save-retry".to_owned())
             .spawn(move || {
-                std::thread::sleep(SAVE_RETRY_DELAY);
+                std::thread::sleep(delay);
+                pending.store(false, Ordering::Release);
                 waker.wake();
             });
         if let Err(error) = spawned {
+            self.save_retry_pending.store(false, Ordering::Release);
             eprintln!("Could not schedule a settings retry: {error}");
         }
     }
@@ -320,7 +390,6 @@ impl App for AutoMouseClick {
                             &mut self.hotkey_recorder,
                             self.automation.is_active(),
                             self.hotkey_unavailable,
-                            self.save_error.is_some(),
                             &mut self.notices,
                         );
                     });
@@ -335,10 +404,19 @@ impl App for AutoMouseClick {
         self.sync_hotkey(waker.clone());
         self.persist(&waker);
 
-        while let Some(notice) = self.notices.pop_front() {
-            eprintln!("{notice}");
-            ui.toast(notice).danger();
-        }
+        // Errors and messages share one bottom notification inside the card. It slides up from
+        // the card's bottom edge, stays for six seconds and does not reserve any form space.
+        notification::show(
+            ui,
+            &mut self.active_notification,
+            &mut self.notices,
+            notification::Geometry {
+                left: SHADOW_PADDING,
+                bottom: SHADOW_PADDING,
+                width: CARD_WIDTH,
+                slide: SHADOW_PADDING,
+            },
+        );
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -608,5 +686,52 @@ mod tests {
 
         let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
         let _ = fs::remove_dir_all(&bad_path);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_only_one_retry_timer_alive() {
+        let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
+        let waker = Waker::new(move || {
+            let _ = wake_sender.send(());
+        });
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig::default(),
+            language: Some("en-US".to_owned()),
+        });
+        app.save_error = Some("not saved".to_owned());
+        app.save_retry_at = Some(Instant::now() + Duration::from_millis(40));
+        app.ensure_save_retry(&waker);
+        assert!(app.save_retry_pending.load(Ordering::Acquire));
+
+        // An edit moves the deadline while the first timer is still asleep. The existing timer
+        // is reused, so only one wake arrives for it.
+        app.save_retry_at = Some(Instant::now() + Duration::from_millis(40));
+        app.ensure_save_retry(&waker);
+        wake_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the retry timer should wake the app");
+        assert!(!app.save_retry_pending.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            wake_receiver.try_recv().is_err(),
+            "a second ensure call must not spawn another timer"
+        );
+
+        // The thread clears its flag before waking; the following persist call can arm a new
+        // timer for a deadline that has not arrived yet.
+        app.save_retry_at = Some(Instant::now() + Duration::from_millis(30));
+        app.ensure_save_retry(&waker);
+        assert!(app.save_retry_pending.load(Ordering::Acquire));
+        wake_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the re-armed timer should wake the app");
+        assert!(!app.save_retry_pending.load(Ordering::Acquire));
+
+        // Recording pauses saving and therefore must not arm another timer.
+        app.hotkey_recorder.start(Hotkey::F2);
+        app.save_retry_at = Some(Instant::now());
+        app.ensure_save_retry(&waker);
+        assert!(!app.save_retry_pending.load(Ordering::Acquire));
+        assert!(wake_receiver.try_recv().is_err());
     }
 }
