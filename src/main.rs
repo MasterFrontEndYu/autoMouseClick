@@ -229,7 +229,11 @@ impl AutoMouseClick {
             self.notify(error);
         } else if report.cancelled {
             if logging {
-                let line = format!("job stopped completed={completed}");
+                let line = if report.launch_pending {
+                    format!("job stopped completed={completed} launch_pending=true")
+                } else {
+                    format!("job stopped completed={completed}")
+                };
                 self.log_line(&line);
             }
             let message = match mode {
@@ -238,7 +242,12 @@ impl AutoMouseClick {
                 | ScriptMode::ScrollUp
                 | ScriptMode::ScrollDown => t!("job-stopped", count = completed).to_string(),
                 ScriptMode::Custom => t!("job-stopped-steps", count = completed).to_string(),
-                ScriptMode::LaunchProgram => t!("job-stopped-program").to_string(),
+                ScriptMode::LaunchProgram => if report.launch_pending {
+                    t!("job-stopped-program-pending")
+                } else {
+                    t!("job-stopped-program")
+                }
+                .to_string(),
                 ScriptMode::LeftHold | ScriptMode::RightHold => if report.hold_pressed {
                     t!("job-stopped-hold")
                 } else {
@@ -988,6 +997,7 @@ mod tests {
             cancelled: false,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
         assert_eq!(
             app.notices.front().map(|notice| notice.message.as_str()),
@@ -1005,6 +1015,7 @@ mod tests {
             cancelled: true,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
         assert_eq!(
             app.notices.back().map(|notice| notice.message.as_str()),
@@ -1040,6 +1051,7 @@ mod tests {
             cancelled: false,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::Custom,
@@ -1047,6 +1059,7 @@ mod tests {
             cancelled: true,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LaunchProgram,
@@ -1054,6 +1067,7 @@ mod tests {
             cancelled: false,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LaunchProgram,
@@ -1061,6 +1075,15 @@ mod tests {
             cancelled: true,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::LaunchProgram,
+            completed: 0,
+            cancelled: true,
+            error: None,
+            hold_pressed: false,
+            launch_pending: true,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LeftHold,
@@ -1068,6 +1091,7 @@ mod tests {
             cancelled: true,
             error: None,
             hold_pressed: true,
+            launch_pending: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LeftHold,
@@ -1075,6 +1099,7 @@ mod tests {
             cancelled: true,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         });
 
         let messages: Vec<_> = app
@@ -1089,6 +1114,7 @@ mod tests {
                 "Custom script stopped after 2 steps.",
                 "Program launched.",
                 "Program launch stopped before starting.",
+                "Stop was requested while Windows was still starting the program; it may still open.",
                 "Long press stopped; the mouse button was released.",
                 "Long press stopped before the mouse button was pressed.",
             ]
@@ -1102,6 +1128,7 @@ mod tests {
                 notification::NotificationKind::Success,
                 notification::NotificationKind::Info,
                 notification::NotificationKind::Success,
+                notification::NotificationKind::Info,
                 notification::NotificationKind::Info,
                 notification::NotificationKind::Info,
                 notification::NotificationKind::Info,
@@ -1148,6 +1175,7 @@ mod tests {
             cancelled: true,
             error: Some("release failed".to_owned()),
             hold_pressed: true,
+            launch_pending: false,
         });
 
         assert_eq!(

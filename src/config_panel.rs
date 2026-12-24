@@ -262,13 +262,18 @@ impl ConfigPanel {
                             .truncate();
                     });
             } else if custom_script {
-                ui.container(Style::row().w_fill().items_center())
-                    .children(|ui| {
-                        ui.text(t!("script-timing-hint"))
-                            .text_size(theme.font_size_sm)
-                            .text_color(theme.muted_foreground)
-                            .truncate();
-                    });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.container(Style::row().w_fill().items_center())
+                        .children(|ui| {
+                            ui.text(t!("script-timing-hint"))
+                                .text_size(theme.font_size_sm)
+                                .text_color(theme.muted_foreground)
+                                .truncate();
+                        });
+                    // Logging applies to custom scripts too; only the timing controls above
+                    // are inapplicable, so the log switch must stay reachable in this mode.
+                    ui.checkbox(&mut config.log, t!("log-actions"));
+                });
             } else {
                 ui.row().gap(18).items_center().children(|ui| {
                     ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())

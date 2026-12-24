@@ -109,42 +109,48 @@ pub struct JobReport {
     pub mode: ScriptMode,
     /// Successful units of work: clicks/notches for built-in modes, executed script commands
     /// (including waits and moves) for Custom, or one program launch.
-    pub completed: u32,
+    pub completed: u64,
     pub cancelled: bool,
     pub error: Option<String>,
     /// Whether a hold-mode job actually pressed the mouse button. A hold stopped during the
     /// countdown or schedule wait never pressed anything, so its notice must not claim release.
     pub hold_pressed: bool,
+    /// Whether a program launch was still inside the shell call when Stop was pressed. The call
+    /// cannot be revoked, so Windows may still open the program after the job has stopped.
+    pub launch_pending: bool,
 }
 
 impl JobReport {
-    fn finished(mode: ScriptMode, completed: u32) -> Self {
+    fn finished(mode: ScriptMode, completed: u64) -> Self {
         Self {
             mode,
             completed,
             cancelled: false,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         }
     }
 
-    fn cancelled(mode: ScriptMode, completed: u32) -> Self {
+    fn cancelled(mode: ScriptMode, completed: u64) -> Self {
         Self {
             mode,
             completed,
             cancelled: true,
             error: None,
             hold_pressed: false,
+            launch_pending: false,
         }
     }
 
-    fn failed(mode: ScriptMode, completed: u32, error: impl Into<String>) -> Self {
+    fn failed(mode: ScriptMode, completed: u64, error: impl Into<String>) -> Self {
         Self {
             mode,
             completed,
             cancelled: false,
             error: Some(error.into()),
             hold_pressed: false,
+            launch_pending: false,
         }
     }
 }
@@ -325,7 +331,17 @@ trait Backend {
     fn release(&self, button: MouseButton) -> Result<(), String>;
     fn wheel(&self, delta: i32) -> Result<(), String>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), String>;
-    fn launch_program(&self, path: &str) -> Result<(), String>;
+    fn launch_program(&self, path: &str, cancel: &Receiver<()>) -> LaunchOutcome;
+}
+
+/// What happened to a program launch. `Cancelled` means the job stopped waiting while the shell
+/// call was still pending; Windows does not allow that call to be revoked, so it may still finish
+/// and open the program after the job has reported that it stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchOutcome {
+    Started,
+    Cancelled,
+    Failed(String),
 }
 
 struct SystemBackend;
@@ -347,8 +363,8 @@ impl Backend for SystemBackend {
         mouse_input::move_to(x, y)
     }
 
-    fn launch_program(&self, path: &str) -> Result<(), String> {
-        launch_program(path)
+    fn launch_program(&self, path: &str, cancel: &Receiver<()>) -> LaunchOutcome {
+        launch_program(path, cancel)
     }
 }
 
@@ -390,9 +406,14 @@ fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -
             if is_cancelled(cancel) {
                 return JobReport::cancelled(mode, 0);
             }
-            match backend.launch_program(task.program_path.trim()) {
-                Ok(()) => JobReport::finished(mode, 1),
-                Err(error) => JobReport::failed(mode, 0, error),
+            match backend.launch_program(task.program_path.trim(), cancel) {
+                LaunchOutcome::Started => JobReport::finished(mode, 1),
+                LaunchOutcome::Cancelled => {
+                    let mut report = JobReport::cancelled(mode, 0);
+                    report.launch_pending = true;
+                    report
+                }
+                LaunchOutcome::Failed(error) => JobReport::failed(mode, 0, error),
             }
         }
         ScriptMode::Custom => {
@@ -493,6 +514,7 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
             cancelled: true,
             error: None,
             hold_pressed: true,
+            launch_pending: false,
         },
         Err(error) => {
             let error = held.release_all().err().unwrap_or(error);
@@ -502,6 +524,7 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
                 cancelled: true,
                 error: Some(t!("error-release-button", detail = error).to_string()),
                 hold_pressed: true,
+                launch_pending: false,
             }
         }
     }
@@ -513,7 +536,7 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
 /// made only of instant actions such as clicks and moves.
 fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> JobReport {
     let mut held = HeldButtons::new(backend);
-    let mut completed = 0u32;
+    let mut completed = 0u64;
     let mode = ScriptMode::Custom;
     let outcome = run_steps(script.steps(), backend, cancel, &mut held, &mut completed);
 
@@ -540,6 +563,7 @@ fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> 
             error: release_error
                 .map(|error| t!("error-release-held-after-stop", detail = error).to_string()),
             hold_pressed: false,
+            launch_pending: false,
         },
         Err(ScriptStop::Failed(error)) => {
             let error = match release_error {
@@ -566,7 +590,7 @@ fn run_steps(
     backend: &dyn Backend,
     cancel: &Receiver<()>,
     held: &mut HeldButtons<'_>,
-    completed: &mut u32,
+    completed: &mut u64,
 ) -> Result<(), ScriptStop> {
     for step in steps {
         if is_cancelled(cancel) {
@@ -614,7 +638,7 @@ fn run_steps(
                 continue;
             }
         }
-        *completed = (*completed).saturating_add(1);
+        *completed += 1;
     }
     Ok(())
 }
@@ -716,9 +740,23 @@ impl ClickTask {
     }
 }
 
-/// Longest single wait while a scheduled time is pending. The local wall clock is read again
-/// after each slice, which keeps DST transitions, manual clock changes and sleep/wake correct.
+/// Longest single wait while a scheduled time is close. The local wall clock is read again after
+/// each slice, which keeps DST transitions, manual clock changes and sleep/wake correct.
 const SCHEDULE_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// While the trigger is far away, checking the wall clock every second only burns wake-ups; a
+/// coarser slice still notices clock and sleep changes quickly, and the last minute is checked
+/// with [`SCHEDULE_RECHECK_INTERVAL`] again.
+const SCHEDULE_FAR_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+const SCHEDULE_NEAR_THRESHOLD: Duration = Duration::from_secs(60);
+
+fn schedule_recheck_slice(remaining: Duration) -> Duration {
+    let interval = if remaining > SCHEDULE_NEAR_THRESHOLD {
+        SCHEDULE_FAR_RECHECK_INTERVAL
+    } else {
+        SCHEDULE_RECHECK_INTERVAL
+    };
+    remaining.min(interval)
+}
 
 /// Waits until `duration` has elapsed. Returns `true` on timeout and `false` when cancelled.
 fn wait_for(cancel: &Receiver<()>, duration: Duration) -> bool {
@@ -805,7 +843,7 @@ fn wait_for_schedule_with(
         if remaining.is_zero() {
             return !is_cancelled(cancel);
         }
-        if !wait(cancel, remaining.min(SCHEDULE_RECHECK_INTERVAL)) {
+        if !wait(cancel, schedule_recheck_slice(remaining)) {
             return false;
         }
     }
@@ -838,8 +876,54 @@ fn remaining_until(schedule: Option<(Date, Time)>, now: LocalNow) -> Duration {
     }
 }
 
+/// How often the worker rechecks cancellation while the shell call is still pending.
+const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits for a pending program launch while staying responsive to Stop. The shell call itself
+/// runs on another thread because Windows offers no way to cancel it once it has started.
+fn wait_for_launch(cancel: &Receiver<()>, result: &Receiver<Result<(), String>>) -> LaunchOutcome {
+    loop {
+        if is_cancelled(cancel) {
+            // If the shell call already finished in the same instant, report its real outcome.
+            return match result.try_recv() {
+                Ok(Ok(())) => LaunchOutcome::Started,
+                Ok(Err(error)) => LaunchOutcome::Failed(error),
+                Err(_) => LaunchOutcome::Cancelled,
+            };
+        }
+        match result.recv_timeout(LAUNCH_POLL_INTERVAL) {
+            Ok(Ok(())) => return LaunchOutcome::Started,
+            Ok(Err(error)) => return LaunchOutcome::Failed(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return LaunchOutcome::Failed(t!("error-launch-thread-stopped").to_string());
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
-fn launch_program(path: &str) -> Result<(), String> {
+fn launch_program(path: &str, cancel: &Receiver<()>) -> LaunchOutcome {
+    let (sender, result) = mpsc::sync_channel::<Result<(), String>>(1);
+    let owned_path = path.to_owned();
+    let spawned = thread::Builder::new()
+        .name("auto-mouse-launch".to_owned())
+        .spawn(move || {
+            let _ = sender.send(shell_launch(&owned_path));
+        });
+    match spawned {
+        // Dropping the handle detaches the helper. Usually it has already ended right after
+        // sending; only a stuck shell call can outlive the worker, and waiting for it is exactly
+        // what Stop must not do.
+        Ok(_helper) => wait_for_launch(cancel, &result),
+        Err(error) => LaunchOutcome::Failed(
+            t!("error-start-launch-thread", detail = error.to_string()).to_string(),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn shell_launch(path: &str) -> Result<(), String> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
@@ -869,9 +953,9 @@ fn launch_program(path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn launch_program(path: &str) -> Result<(), String> {
-    let _ = path;
-    Err(t!("error-launch-windows-only").to_string())
+fn launch_program(path: &str, cancel: &Receiver<()>) -> LaunchOutcome {
+    let _ = (path, cancel);
+    LaunchOutcome::Failed(t!("error-launch-windows-only").to_string())
 }
 
 #[cfg(test)]
@@ -949,9 +1033,9 @@ mod tests {
             Ok(())
         }
 
-        fn launch_program(&self, _path: &str) -> Result<(), String> {
+        fn launch_program(&self, _path: &str, _cancel: &Receiver<()>) -> LaunchOutcome {
             self.launch_attempts.set(self.launch_attempts.get() + 1);
-            Ok(())
+            LaunchOutcome::Started
         }
     }
 
@@ -1113,7 +1197,31 @@ mod tests {
         );
 
         assert!(waited);
-        assert_eq!(waits, vec![Duration::from_secs(1)]);
+        assert_eq!(waits, vec![SCHEDULE_FAR_RECHECK_INTERVAL]);
+    }
+
+    #[test]
+    fn schedule_recheck_is_coarse_only_while_the_target_is_far_away() {
+        assert_eq!(
+            schedule_recheck_slice(Duration::from_secs(24 * 60 * 60)),
+            SCHEDULE_FAR_RECHECK_INTERVAL
+        );
+        assert_eq!(
+            schedule_recheck_slice(Duration::from_secs(61)),
+            SCHEDULE_FAR_RECHECK_INTERVAL
+        );
+        assert_eq!(
+            schedule_recheck_slice(Duration::from_secs(60)),
+            Duration::from_secs(60).min(SCHEDULE_RECHECK_INTERVAL)
+        );
+        assert_eq!(
+            schedule_recheck_slice(Duration::from_millis(2_500)),
+            SCHEDULE_RECHECK_INTERVAL
+        );
+        assert_eq!(
+            schedule_recheck_slice(Duration::from_millis(400)),
+            Duration::from_millis(400)
+        );
     }
 
     #[test]
@@ -1315,6 +1423,42 @@ mod tests {
         drop(sender);
         assert!(is_cancelled(&cancel));
         assert!(!wait_for(&cancel, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_program_launch_reports_the_shell_result_when_it_finishes_first() {
+        let (_cancel_sender, cancel) = mpsc::channel::<()>();
+        let (result_sender, result) = mpsc::channel();
+        result_sender.send(Ok(())).unwrap();
+        assert_eq!(wait_for_launch(&cancel, &result), LaunchOutcome::Started);
+
+        let (result_sender, result) = mpsc::channel();
+        result_sender.send(Err("launch failed".to_owned())).unwrap();
+        assert_eq!(
+            wait_for_launch(&cancel, &result),
+            LaunchOutcome::Failed("launch failed".to_owned())
+        );
+    }
+
+    #[test]
+    fn cancelling_ends_a_program_launch_wait_while_the_shell_call_is_still_pending() {
+        let (cancel_sender, cancel) = mpsc::channel::<()>();
+        let (result_sender, result) = mpsc::channel::<Result<(), String>>();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(cancel_sender);
+        });
+        let started = Instant::now();
+        let outcome = wait_for_launch(&cancel, &result);
+        canceller.join().unwrap();
+
+        assert_eq!(outcome, LaunchOutcome::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Stop must not wait for the blocking shell call"
+        );
+        // The simulated shell call may finish later; its late result is simply ignored.
+        let _ = result_sender.send(Ok(()));
     }
 
     #[test]

@@ -38,6 +38,7 @@ job-stopped-steps = { $count ->
 }
 job-finished-program = Program launched.
 job-stopped-program = Program launch stopped before starting.
+job-stopped-program-pending = Stop was requested while Windows was still starting the program; it may still open.
 job-finished-hold = Long press finished; the mouse button was released.
 job-stopped-hold = Long press stopped; the mouse button was released.
 job-stopped-hold-before-start = Long press stopped before the mouse button was pressed.
@@ -50,7 +51,7 @@ mode-scroll-up = Scroll up
 mode-scroll-down = Scroll down
 mode-launch-program = Launch program
 mode-custom = Custom script
-script-timing-hint = Custom scripts set their timing with delay / repeat
+script-timing-hint = Timing is set by delay / repeat
 
 pick-date = Pick a date…
 calendar-title = Pick a date
@@ -78,6 +79,8 @@ error-script-not-loaded = The custom script has not been loaded.
 error-job-running = A click job is already running.
 error-engine-unavailable = The click engine is unavailable.
 error-start-click-thread = Could not start the click thread: { $detail }
+error-start-launch-thread = Could not start the program launch thread: { $detail }
+error-launch-thread-stopped = The program launch stopped without reporting a result.
 error-worker-stopped = The click thread stopped unexpectedly.
 error-release-button = Could not release the mouse button: { $detail }
 error-release-held-button = Could not release a held mouse button: { $detail }
@@ -94,6 +97,7 @@ error-mouse-windows-only = Mouse input is currently implemented for Windows only
 error-move-windows-only = Moving the mouse is currently implemented for Windows only.
 error-move-failed = Could not move the pointer to ({ $x }, { $y }): { $detail }
 error-send-input = SendInput injected { $sent } of { $expected } events: { $detail }
+error-send-input-no-detail = the system gave no error detail; the target window may be running elevated
 
 script-no-commands = the script has no commands
 script-open-failed = Could not open script "{ $path }": { $detail }

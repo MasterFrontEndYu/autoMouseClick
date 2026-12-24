@@ -138,7 +138,15 @@ fn send(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result
     if sent as usize == expected {
         Ok(())
     } else {
-        let detail = std::io::Error::last_os_error().to_string();
+        // SendInput does not promise to set the last error when it injects nothing (for example
+        // when the foreground window is elevated and UIPI blocks the input), so a zero error code
+        // must not be shown as "The operation completed successfully."
+        let error = std::io::Error::last_os_error();
+        let detail = if error.raw_os_error() == Some(0) {
+            t!("error-send-input-no-detail").to_string()
+        } else {
+            error.to_string()
+        };
         Err(t!(
             "error-send-input",
             sent = sent,

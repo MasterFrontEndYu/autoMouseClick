@@ -308,9 +308,52 @@ struct HookSink {
     process_id: u32,
     modifiers: ModifierState,
     capturing: Arc<AtomicBool>,
-    /// Keys whose key-down was swallowed while recording, so their key-up is swallowed too and
-    /// keys held before recording started cannot leave a stuck modifier behind.
-    swallowed_keys: HashSet<u16>,
+    presses: PressTracker,
+}
+
+/// Keeps the physical key-down state separately from the keys whose events this recorder has
+/// swallowed. A modifier held before recording started has already delivered its original
+/// key-down to the window; its auto-repeat key-downs must therefore neither be recorded nor make
+/// the later key-up disappear.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct PressTracker {
+    down: HashSet<u16>,
+    swallowed: HashSet<u16>,
+}
+
+#[cfg(windows)]
+impl PressTracker {
+    fn new(down: HashSet<u16>) -> Self {
+        Self {
+            down,
+            swallowed: HashSet::new(),
+        }
+    }
+
+    /// Records a key-down and returns `(is_a_new_press, should_swallow)`. An auto-repeat is never
+    /// a new press. While recording it is still swallowed so the interface stays inert; after
+    /// recording ends only repeats of a key whose original key-down was swallowed stay swallowed.
+    fn press(&mut self, virtual_key: u16, capturing: bool, ours: bool) -> (bool, bool) {
+        if !self.down.insert(virtual_key) {
+            return (
+                false,
+                ours && (capturing || self.swallowed.contains(&virtual_key)),
+            );
+        }
+        if capturing {
+            self.swallowed.insert(virtual_key);
+            (true, true)
+        } else {
+            (true, false)
+        }
+    }
+
+    /// Records a key-up and returns whether it belongs to a key-down this recorder swallowed.
+    fn release(&mut self, virtual_key: u16, ours: bool) -> bool {
+        self.down.remove(&virtual_key);
+        self.swallowed.remove(&virtual_key) && ours
+    }
 }
 
 /// Tracks physical modifier transitions in the hook thread. Low-level keyboard hooks run before
@@ -338,20 +381,26 @@ impl ModifierState {
     fn from_os() -> Self {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-        let down = |virtual_key: u16| -> bool {
+        Self::from_query(|virtual_key| {
             // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
             unsafe { (GetAsyncKeyState(i32::from(virtual_key)) as u16) & 0x8000 != 0 }
-        };
+        })
+    }
+
+    /// Seeds the state from the OS. Only the physical left/right modifier codes are read:
+    /// `GetAsyncKeyState(VK_CONTROL)` answers for either side, and seeding the generic flag from
+    /// it would leave that flag stuck once the hook's side-specific key-up arrives.
+    fn from_query(mut down: impl FnMut(u16) -> bool) -> Self {
         Self {
-            left_ctrl: down(0xA2),     // VK_LCONTROL
-            right_ctrl: down(0xA3),    // VK_RCONTROL
-            generic_ctrl: down(0x11),  // VK_CONTROL
-            left_alt: down(0xA4),      // VK_LMENU
-            right_alt: down(0xA5),     // VK_RMENU
-            generic_alt: down(0x12),   // VK_MENU
-            left_shift: down(0xA0),    // VK_LSHIFT
-            right_shift: down(0xA1),   // VK_RSHIFT
-            generic_shift: down(0x10), // VK_SHIFT
+            left_ctrl: down(0xA2),   // VK_LCONTROL
+            right_ctrl: down(0xA3),  // VK_RCONTROL
+            generic_ctrl: false,     // only set by a generic hook event
+            left_alt: down(0xA4),    // VK_LMENU
+            right_alt: down(0xA5),   // VK_RMENU
+            generic_alt: false,      // only set by a generic hook event
+            left_shift: down(0xA0),  // VK_LSHIFT
+            right_shift: down(0xA1), // VK_RSHIFT
+            generic_shift: false,    // only set by a generic hook event
         }
     }
 
@@ -410,11 +459,31 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Virtual keys the recorder can display and register. The hook only reports these codes (and
-/// Escape), so modifier keys themselves never become a recorded "main key".
+/// Main keys the hook reports to the recorder. Every non-modifier key is reported so unsupported
+/// keys can produce the "key not supported" hint; modifier keys themselves never become a
+/// recorded "main key".
 #[cfg(windows)]
-fn is_recordable_virtual_key(virtual_key: u16) -> bool {
-    is_supported_hotkey_key(virtual_key) || virtual_key == VK_ESCAPE
+fn is_reportable_virtual_key(virtual_key: u16) -> bool {
+    !matches!(
+        virtual_key,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0x5D | 0xA0..=0xA5
+    )
+}
+
+/// The keys that are physically down when the hook is installed. A key already held at that
+/// moment already delivered its key-down earlier, so its first repeat must not be mistaken for a
+/// new press.
+#[cfg(windows)]
+fn keys_down_at_start() -> HashSet<u16> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+    // 0x01..=0x07 are mouse buttons, which never arrive through this keyboard hook.
+    (0x08..=0xFEu16)
+        .filter(|&virtual_key| {
+            // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
+            unsafe { (GetAsyncKeyState(i32::from(virtual_key)) as u16) & 0x8000 != 0 }
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -496,7 +565,7 @@ fn capture_keys(
             process_id,
             modifiers: ModifierState::from_os(),
             capturing,
-            swallowed_keys: HashSet::new(),
+            presses: PressTracker::new(keys_down_at_start()),
         });
     });
 
@@ -615,16 +684,16 @@ unsafe extern "system" fn keyboard_hook(
             let ours = foreground_belongs_to_process(sink.process_id);
             let capturing = ours && sink.capturing.load(Ordering::Acquire);
             let Some(virtual_key) = virtual_key else {
-                return capturing;
+                return key_down && capturing;
             };
 
             // Track physical modifier transitions even while another app has focus, so a
             // modifier held or released outside this window does not leave a stale flag when
             // focus returns. Only keys pressed inside this app are reported as recordings.
             sink.modifiers.update(virtual_key, key_down);
-            if capturing && key_down {
-                sink.swallowed_keys.insert(virtual_key);
-                if is_recordable_virtual_key(virtual_key) {
+            if key_down {
+                let (is_new_press, swallow) = sink.presses.press(virtual_key, capturing, ours);
+                if is_new_press && capturing && is_reportable_virtual_key(virtual_key) {
                     let event = RawKeyEvent {
                         virtual_key,
                         ctrl: sink.modifiers.ctrl(),
@@ -634,15 +703,12 @@ unsafe extern "system" fn keyboard_hook(
                     let _ = sink.sender.send(event);
                     sink.waker.wake();
                 }
-            }
-
-            if key_down {
-                capturing
+                swallow
             } else {
                 // Only swallow the matching key-up for a key-down that was actually swallowed.
                 // Keys already held before recording started keep their normal key-up, so the
                 // foreground window cannot be left with a stuck modifier.
-                sink.swallowed_keys.remove(&virtual_key) && ours
+                sink.presses.release(virtual_key, ours)
             }
         })
         .unwrap_or(false);
@@ -826,6 +892,21 @@ mod tests {
         );
         assert_eq!(recorder.hint(), RecorderHint::UnsupportedKey);
         assert!(recorder.is_recording());
+
+        // Numpad 5 is a real main key the hook reports, but it cannot be a hotkey's main key.
+        sender
+            .send(RawKeyEvent {
+                virtual_key: 0x65,
+                ctrl: true,
+                alt: false,
+                shift: false,
+            })
+            .unwrap();
+        assert_eq!(
+            recorder.handle_input(&Input::default()),
+            RecordEvent::UnsupportedKey
+        );
+        assert!(recorder.is_recording());
     }
 
     #[test]
@@ -897,11 +978,70 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn key_poller_watches_main_keys_but_never_modifier_keys() {
-        assert!(is_recordable_virtual_key(0x4B)); // K
-        assert!(is_recordable_virtual_key(VK_ESCAPE));
+        assert!(is_reportable_virtual_key(0x4B)); // K
+        assert!(is_reportable_virtual_key(VK_ESCAPE));
+        // Unsupported keys must still be reported so the UI can say they are not supported.
+        assert!(is_reportable_virtual_key(0x2C)); // PrintScreen
+        assert!(is_reportable_virtual_key(0x65)); // Numpad 5
         for modifier in [0x10, 0x11, 0x12, 0x5B, 0x5C] {
-            assert!(!is_recordable_virtual_key(modifier));
+            assert!(!is_reportable_virtual_key(modifier));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn modifiers_held_at_start_are_cleared_by_their_physical_key_up() {
+        // Nothing but the physical left Ctrl was down when the hook was installed. The old
+        // snapshot also seeded the generic Ctrl flag, which the side-specific key-up never
+        // cleared, so Ctrl stayed logically held for the rest of the recording.
+        let mut modifiers = ModifierState::from_query(|virtual_key| virtual_key == 0xA2);
+        assert!(modifiers.ctrl());
+        assert!(!modifiers.alt() && !modifiers.shift());
+
+        modifiers.update(0xA2, false); // VK_LCONTROL key-up from the hook
+        assert!(!modifiers.ctrl());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_seeded_modifier_is_cleared_when_all_of_its_physical_keys_are_released() {
+        let mut modifiers = ModifierState::from_query(|_| true);
+        assert!(modifiers.ctrl() && modifiers.alt() && modifiers.shift());
+        for key in [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            modifiers.update(key, false);
+        }
+        assert!(!modifiers.ctrl() && !modifiers.alt() && !modifiers.shift());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_repeat_of_a_key_held_before_recording_is_not_treated_as_a_new_press() {
+        let mut presses = PressTracker::new(HashSet::from([0xA2])); // left Ctrl held before start
+
+        // Auto-repeat while recording: not a new press and swallowed so the interface stays
+        // inert, but not remembered as a swallowed press: its real key-down already reached the
+        // window, so its key-up is forwarded normally too.
+        assert_eq!(presses.press(0xA2, true, true), (false, true));
+        // Once recording ends the held key's repeats are forwarded again, keeping the stream
+        // balanced for the window that saw the original key-down.
+        assert_eq!(presses.press(0xA2, false, true), (false, false));
+        assert!(!presses.release(0xA2, true));
+
+        // A key pressed while recording is swallowed: repeats and the key-up pair with it.
+        assert_eq!(presses.press(0x4B, true, true), (true, true));
+        assert_eq!(presses.press(0x4B, true, true), (false, true));
+        assert!(presses.release(0x4B, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeats_of_a_key_swallowed_while_recording_stay_swallowed_after_recording_ends() {
+        let mut presses = PressTracker::default();
+        assert_eq!(presses.press(0x4B, true, true), (true, true));
+        // The recording has ended but the key is still physically held.
+        assert_eq!(presses.press(0x4B, false, true), (false, true));
+        assert!(presses.release(0x4B, true));
+        assert_eq!(presses.press(0x4B, false, true), (true, false));
     }
 
     #[cfg(windows)]

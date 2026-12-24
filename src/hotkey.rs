@@ -87,6 +87,13 @@ impl HotkeyService {
         if self.requested == combo && (combo.is_none() || self.active.is_some()) {
             return Ok(());
         }
+        // Refuse a combination that a detached listener may still own before tearing down the
+        // key that is currently working. The working listener must survive a rejected rebind.
+        if let Some(combo) = combo
+            && self.is_stalled(combo)
+        {
+            return Err(t!("error-hotkey-listener-stuck", combo = combo.to_string()).to_string());
+        }
 
         let previous = self.requested;
         self.stop_active();
@@ -101,12 +108,6 @@ impl HotkeyService {
             }
             return Ok(());
         };
-
-        if self.is_stalled(combo) {
-            let error = t!("error-hotkey-listener-stuck", combo = combo.to_string()).to_string();
-            self.restore_fallback(fallback, combo);
-            return Err(error);
-        }
 
         #[cfg(windows)]
         {
@@ -501,6 +502,58 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_stalled_combination_does_not_tear_down_the_working_hotkey() {
+        let _language = crate::i18n::test_support::english();
+        let working = KeyCombo {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            virtual_key: 0x4B,
+        };
+        let stalled = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            virtual_key: 0x86, // F23
+        };
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = release_receiver.recv();
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let (_press_sender, presses) = mpsc::channel();
+        let mut service = HotkeyService::new(Waker::new(|| {}));
+        service.requested = Some(working);
+        service.active = Some(Active {
+            combo: working,
+            thread_id: 0,
+            thread: Some(thread),
+            running: Arc::clone(&running),
+            presses,
+        });
+        service.stalled.push(StalledListener {
+            combo: stalled,
+            running: Arc::new(AtomicBool::new(true)),
+        });
+
+        assert!(service.rebind(Some(stalled)).is_err());
+        assert_eq!(service.requested, Some(working));
+        assert!(service.has_active());
+        assert_eq!(service.active_combo(), Some(working));
+
+        // Let the stand-in listener finish so dropping the service joins it immediately.
+        let _ = release_sender.send(());
+        while !service
+            .active
+            .as_ref()
+            .is_some_and(|active| active.thread.as_ref().is_some_and(JoinHandle::is_finished))
+        {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_listener_guard_clears_state_and_wakes_when_the_thread_unwinds() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -520,6 +573,41 @@ mod tests {
         assert!(result.is_err());
         assert!(!running.load(Ordering::Acquire));
         assert!(woke.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_listener_guard_unregisters_a_real_hotkey_when_dropped() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+        };
+
+        let modifiers = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT;
+        // F19 is unlikely to be taken by another application. If it is, there is nothing this
+        // test can prove about unregistering it, so skip rather than fail unrelated runs.
+        let Ok(()) = (unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, 0x82) }) else {
+            return;
+        };
+        {
+            let _guard = ListenerGuard {
+                running: Arc::new(AtomicBool::new(true)),
+                waker: Waker::new(|| {}),
+                notify: false,
+                registered: true,
+            };
+        }
+        // Registering the same combination again only succeeds if the guard released it.
+        let reused = unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, 0x82) };
+        assert!(
+            reused.is_ok(),
+            "the listener guard should have unregistered its key"
+        );
+        if reused.is_ok() {
+            // SAFETY: this thread registered the hotkey above.
+            unsafe {
+                let _ = UnregisterHotKey(None, HOTKEY_ID);
+            }
+        }
     }
 
     #[cfg(windows)]

@@ -34,18 +34,33 @@ pub fn file_path() -> PathBuf {
 
 /// Appends one timestamped line, creating the log directory when needed. Rotates the current
 /// file to `<path>.1` when adding the line would exceed [`MAX_LOG_BYTES`].
+#[cfg(test)]
 pub fn append_line(path: &Path, message: &str) -> io::Result<()> {
     append_line_with_limit(path, message, MAX_LOG_BYTES)
 }
 
+#[cfg(test)]
 fn append_line_with_limit(path: &Path, message: &str, limit: u64) -> io::Result<()> {
+    let line = format!("{} {message}\n", timestamp());
+    append_preformatted_with_limit(path, &line, limit)
+}
+
+/// Appends a line whose timestamp was taken when the event happened (when the UI queued it),
+/// not when a possibly backlogged writer thread gets around to it.
+fn append_preformatted(path: &Path, line: &str) -> io::Result<()> {
+    append_preformatted_with_limit(path, line, MAX_LOG_BYTES)
+}
+
+fn append_preformatted_with_limit(path: &Path, line: &str, limit: u64) -> io::Result<()> {
+    // The size check, rotation and append form one transaction. Without a lock, two app
+    // instances rotating at the same time can delete each other's fresh backup.
+    let _lock = lock_log()?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
-    let line = format!("{} {message}\n", timestamp());
     match fs::metadata(path) {
         Ok(metadata)
             if metadata.len() > 0 && metadata.len().saturating_add(line.len() as u64) > limit =>
@@ -59,6 +74,70 @@ fn append_line_with_limit(path: &Path, message: &str, limit: u64) -> io::Result<
 
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())
+}
+
+#[cfg(not(windows))]
+static LOCAL_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held for the whole check-size/rotate/append sequence. On Windows this is a named mutex so
+/// other instances of the app are excluded too; Windows mutexes are recursive for the owning
+/// thread, so a single logger never blocks itself.
+struct LogLock {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for LogLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::ReleaseMutex;
+            // SAFETY: this guard owns a handle to the mutex it acquired in `lock_log`.
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lock_log() -> io::Result<LogLock> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+    use windows::core::PCWSTR;
+
+    let name: Vec<u16> = "Local\\autoMouseClick-action-log\0"
+        .encode_utf16()
+        .collect();
+    // SAFETY: the NUL-terminated name outlives the call.
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // SAFETY: `handle` is a valid mutex handle owned by this guard.
+    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        Ok(LogLock { handle })
+    } else {
+        // SAFETY: the wait failed, so this thread does not own the mutex; release only the handle.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        Err(io::Error::other(format!(
+            "could not lock the action log: wait returned {wait:?}"
+        )))
+    }
+}
+
+#[cfg(not(windows))]
+fn lock_log() -> io::Result<LogLock> {
+    Ok(LogLock {
+        _guard: LOCAL_LOG_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    })
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -132,8 +211,8 @@ impl ActionLog {
             .spawn(move || {
                 while let Ok(command) = commands.recv() {
                     match command {
-                        Command::Line(message) => {
-                            let result = append_line(&worker_path, &message)
+                        Command::Line(line) => {
+                            let result = append_preformatted(&worker_path, &line)
                                 .map_err(|error| error.to_string());
                             let _ = result_sender.send(result);
                             if let Ok(waker) = worker_waker.lock()
@@ -190,7 +269,8 @@ impl ActionLog {
         let Some(commands) = &self.commands else {
             return Err(t!("error-log-writer-unavailable").to_string());
         };
-        match commands.try_send(Command::Line(message.into())) {
+        let line = format!("{} {}\n", timestamp(), message.into());
+        match commands.try_send(Command::Line(line)) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => Err(t!("error-log-queue-full").to_string()),
             Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -395,5 +475,52 @@ mod tests {
             log.append("overflow").unwrap_err(),
             "The action log queue is full."
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_queued_line_keeps_the_timestamp_from_when_it_was_queued() {
+        let path = unique_path("action-log-queued-time");
+        let log = ActionLog::new(path.clone());
+        let before = timestamp();
+        log.append("job started mode=left-click").unwrap();
+        // Give a writer that stamps lines late plenty of time to fall behind the event.
+        std::thread::sleep(Duration::from_millis(80));
+        log.flush();
+        let after = timestamp();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let line = text.lines().next().unwrap();
+        let stamped = &line[..23];
+        assert!(
+            stamped >= before.as_str() && stamped < after.as_str(),
+            "the line should carry the enqueue time ({before}..{after}), got {stamped}"
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn appending_waits_for_the_shared_action_log_lock() {
+        let path = unique_path("action-log-lock");
+        let lock = lock_log().unwrap();
+        let (done_sender, done) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker = thread::spawn(move || {
+            append_line(&worker_path, "job started mode=left-click").unwrap();
+            let _ = done_sender.send(());
+        });
+
+        assert!(
+            done.recv_timeout(Duration::from_millis(80)).is_err(),
+            "an append from another thread must wait while the log lock is held"
+        );
+        drop(lock);
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("the append should proceed once the lock is released");
+        worker.join().unwrap();
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
