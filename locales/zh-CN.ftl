@@ -24,6 +24,7 @@ mode-scroll-up = 向上滚动
 mode-scroll-down = 向下滚动
 mode-launch-program = 启动程序
 mode-custom = 自定义脚本
+script-timing-hint = 自定义脚本在文件里用 delay / repeat 控制节奏
 
 pick-date = 选择日期…
 calendar-title = 选择日期

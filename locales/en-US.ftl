@@ -24,6 +24,7 @@ mode-scroll-up = Scroll up
 mode-scroll-down = Scroll down
 mode-launch-program = Launch program
 mode-custom = Custom script
+script-timing-hint = Custom scripts set their timing with delay / repeat
 
 pick-date = Pick a date…
 calendar-title = Pick a date

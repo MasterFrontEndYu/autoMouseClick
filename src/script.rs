@@ -1,0 +1,481 @@
+//! Parser and in-memory model for MouseClickTool's `.msck` scripts.
+//!
+//! A script is a UTF-8 text file with one command per line. Timing is part of the script
+//! (`delay` and `repeat`), so a custom script does not use the interval, count or random
+//! jitter controls from the main window. The parser is deliberately separate from the worker:
+//! a script is read and fully validated before a job starts, and the worker only executes the
+//! parsed [`Step`] tree.
+
+use std::fs;
+use std::time::Duration;
+
+use crate::mouse_input::{MouseButton, WHEEL_DELTA};
+
+/// Refuse to load a script larger than this. A script is a short list of commands, not a data
+/// file, and the limit keeps a mistaken selection (or a huge text file) from stalling the UI
+/// while it is read.
+pub const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+
+/// Maximum number of commands and `repeat` blocks in one script. This prevents a pathological
+/// file from consuming an unbounded amount of memory before the job even starts.
+const MAX_STEPS: usize = 10_000;
+const MAX_REPEAT_DEPTH: usize = 16;
+const MAX_REPEAT_TIMES: u32 = 1_000_000;
+
+/// One executable command. `Repeat` owns its body, so the parser turns the flat text into a
+/// tree and the worker never needs to understand source lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Delay(Duration),
+    MoveTo { x: i32, y: i32 },
+    Click(MouseButton),
+    Press(MouseButton),
+    Release(MouseButton),
+    Scroll { up: bool, notches: u32 },
+    Repeat { times: u32, body: Vec<Step> },
+}
+
+/// A parsed script. The parser guarantees at least one top-level step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    steps: Vec<Step>,
+}
+
+impl Script {
+    /// Parses `.msck` source. Errors include the 1-based source line whenever they can.
+    pub fn parse(source: &str) -> Result<Self, String> {
+        // A BOM is common in files saved by Windows editors and is not part of the first command.
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let mut root = Vec::new();
+        let mut open_repeats: Vec<Frame> = Vec::new();
+        let mut node_count = 0usize;
+
+        for (index, raw_line) in source.lines().enumerate() {
+            let line_number = index + 1;
+            let line = raw_line
+                .split_once('#')
+                .map_or(raw_line, |(before, _)| before)
+                .trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let command = parts[0];
+            if command.eq_ignore_ascii_case("repeat") {
+                expect_arity(&parts, 2, line_number)?;
+                let times = parse_number::<u32>(parts[1], line_number, "repeat count")?;
+                if times == 0 {
+                    return Err(line_error(line_number, "repeat count must be at least 1"));
+                }
+                if times > MAX_REPEAT_TIMES {
+                    return Err(line_error(
+                        line_number,
+                        format!("repeat count must not exceed {MAX_REPEAT_TIMES}"),
+                    ));
+                }
+                if open_repeats.len() >= MAX_REPEAT_DEPTH {
+                    return Err(line_error(
+                        line_number,
+                        format!("repeat blocks are nested too deeply (maximum {MAX_REPEAT_DEPTH})"),
+                    ));
+                }
+                open_repeats.push(Frame {
+                    times,
+                    line: line_number,
+                    steps: Vec::new(),
+                });
+                continue;
+            }
+
+            if command.eq_ignore_ascii_case("end") {
+                expect_arity(&parts, 1, line_number)?;
+                let Some(frame) = open_repeats.pop() else {
+                    return Err(line_error(line_number, "end has no matching repeat"));
+                };
+                if frame.steps.is_empty() {
+                    return Err(line_error(
+                        frame.line,
+                        "repeat has an empty body; put at least one command before end",
+                    ));
+                }
+                add_step(
+                    &mut root,
+                    &mut open_repeats,
+                    Step::Repeat {
+                        times: frame.times,
+                        body: frame.steps,
+                    },
+                    &mut node_count,
+                    line_number,
+                )?;
+                continue;
+            }
+
+            let step = parse_command(&parts, line_number)?;
+            add_step(
+                &mut root,
+                &mut open_repeats,
+                step,
+                &mut node_count,
+                line_number,
+            )?;
+        }
+
+        if let Some(frame) = open_repeats.last() {
+            return Err(line_error(frame.line, "repeat is missing its matching end"));
+        }
+        if root.is_empty() {
+            return Err("the script has no commands".to_owned());
+        }
+        Ok(Self { steps: root })
+    }
+
+    /// Reads and parses a script file. The returned message is suitable for the UI toast.
+    pub fn load(path: &str) -> Result<Self, String> {
+        let metadata = fs::metadata(path)
+            .map_err(|error| format!("Could not open script \"{path}\": {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("Script path \"{path}\" is not a file."));
+        }
+        if metadata.len() > MAX_SCRIPT_BYTES {
+            return Err(format!(
+                "Script \"{path}\" is too large ({} bytes; maximum {MAX_SCRIPT_BYTES}).",
+                metadata.len()
+            ));
+        }
+        let source = fs::read_to_string(path)
+            .map_err(|error| format!("Could not read script \"{path}\" as UTF-8 text: {error}"))?;
+        Self::parse(&source).map_err(|error| format!("Script \"{path}\": {error}"))
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+}
+
+struct Frame {
+    times: u32,
+    /// Line of the `repeat` command, used when this block is left unclosed.
+    line: usize,
+    steps: Vec<Step>,
+}
+
+fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
+    let command = parts[0].to_ascii_lowercase();
+    match command.as_str() {
+        "delay" => {
+            expect_arity(parts, 2, line_number)?;
+            let millis = parse_number::<u64>(parts[1], line_number, "delay")?;
+            Ok(Step::Delay(Duration::from_millis(millis)))
+        }
+        "move" => {
+            expect_arity(parts, 3, line_number)?;
+            Ok(Step::MoveTo {
+                x: parse_number::<i32>(parts[1], line_number, "x")?,
+                y: parse_number::<i32>(parts[2], line_number, "y")?,
+            })
+        }
+        "left_click" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Click(MouseButton::Left))
+        }
+        "right_click" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Click(MouseButton::Right))
+        }
+        "left_down" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Press(MouseButton::Left))
+        }
+        "left_up" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Release(MouseButton::Left))
+        }
+        "right_down" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Press(MouseButton::Right))
+        }
+        "right_up" => {
+            expect_arity(parts, 1, line_number)?;
+            Ok(Step::Release(MouseButton::Right))
+        }
+        "scroll_up" | "scroll_down" => {
+            expect_arity(parts, 2, line_number)?;
+            let notches = parse_number::<u32>(parts[1], line_number, "scroll amount")?;
+            if notches == 0 {
+                return Err(line_error(
+                    line_number,
+                    format!("{command} needs at least one wheel notch"),
+                ));
+            }
+            // The run loop multiplies notches by WHEEL_DELTA in an i32. Reject an amount that
+            // could overflow it here, where the error can still point at the offending line.
+            if notches > (i32::MAX / WHEEL_DELTA) as u32 {
+                return Err(line_error(line_number, "scroll amount is too large"));
+            }
+            Ok(Step::Scroll {
+                up: command == "scroll_up",
+                notches,
+            })
+        }
+        _ => Err(line_error(
+            line_number,
+            format!(
+                "unknown command \"{}\" (expected delay, move, left_click, right_click, \
+                 left_down, left_up, right_down, right_up, scroll_up, scroll_down, repeat or end)",
+                parts[0]
+            ),
+        )),
+    }
+}
+
+fn add_step(
+    root: &mut Vec<Step>,
+    open_repeats: &mut [Frame],
+    step: Step,
+    node_count: &mut usize,
+    line_number: usize,
+) -> Result<(), String> {
+    *node_count += 1;
+    if *node_count > MAX_STEPS {
+        return Err(line_error(
+            line_number,
+            format!(
+                "script has too many commands (maximum {MAX_STEPS} commands and repeat blocks)"
+            ),
+        ));
+    }
+    if let Some(frame) = open_repeats.last_mut() {
+        frame.steps.push(step);
+    } else {
+        root.push(step);
+    }
+    Ok(())
+}
+
+fn expect_arity(parts: &[&str], expected: usize, line_number: usize) -> Result<(), String> {
+    if parts.len() == expected {
+        return Ok(());
+    }
+    let supplied = parts.len() - 1;
+    let wanted = expected - 1;
+    Err(line_error(
+        line_number,
+        format!(
+            "{} expects {wanted} argument{}, got {supplied}",
+            parts[0],
+            if wanted == 1 { "" } else { "s" }
+        ),
+    ))
+}
+
+fn parse_number<T: std::str::FromStr>(
+    token: &str,
+    line_number: usize,
+    what: &str,
+) -> Result<T, String> {
+    token
+        .parse::<T>()
+        .map_err(|_| line_error(line_number, format!("invalid {what} \"{token}\"")))
+}
+
+fn line_error(line_number: usize, message: impl std::fmt::Display) -> String {
+    format!("line {line_number}: {message}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_whole_command_set_and_nested_repeats() {
+        let source = concat!(
+            "\u{feff}# a comment on its own line\r\n",
+            "move -10 20   # trailing comments are allowed\r\n",
+            "left_click\r\n",
+            "right_click\r\n",
+            "delay 150\r\n",
+            "scroll_up 2\r\n",
+            "scroll_down 3\r\n",
+            "left_down\r\n",
+            "left_up\r\n",
+            "right_down\r\n",
+            "right_up\r\n",
+            "REPEAT 2\r\n",
+            "  left_click\r\n",
+            "  repeat 3\r\n",
+            "    delay 5\r\n",
+            "  end\r\n",
+            "end\r\n",
+        );
+
+        let script = Script::parse(source).expect("script should parse");
+        assert_eq!(
+            script.steps(),
+            &[
+                Step::MoveTo { x: -10, y: 20 },
+                Step::Click(MouseButton::Left),
+                Step::Click(MouseButton::Right),
+                Step::Delay(Duration::from_millis(150)),
+                Step::Scroll {
+                    up: true,
+                    notches: 2,
+                },
+                Step::Scroll {
+                    up: false,
+                    notches: 3,
+                },
+                Step::Press(MouseButton::Left),
+                Step::Release(MouseButton::Left),
+                Step::Press(MouseButton::Right),
+                Step::Release(MouseButton::Right),
+                Step::Repeat {
+                    times: 2,
+                    body: vec![
+                        Step::Click(MouseButton::Left),
+                        Step::Repeat {
+                            times: 3,
+                            body: vec![Step::Delay(Duration::from_millis(5))],
+                        },
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_and_comment_only_scripts_are_rejected() {
+        assert_eq!(
+            Script::parse(" \n# only a comment\n\r\n").unwrap_err(),
+            "the script has no commands"
+        );
+        assert_eq!(Script::parse("").unwrap_err(), "the script has no commands");
+    }
+
+    #[test]
+    fn errors_name_the_offending_line() {
+        assert_eq!(
+            Script::parse("left_click\njump 5").unwrap_err(),
+            "line 2: unknown command \"jump\" (expected delay, move, left_click, right_click, \
+             left_down, left_up, right_down, right_up, scroll_up, scroll_down, repeat or end)"
+        );
+        assert_eq!(
+            Script::parse("delay nope").unwrap_err(),
+            "line 1: invalid delay \"nope\""
+        );
+        assert_eq!(
+            Script::parse("move 10").unwrap_err(),
+            "line 1: move expects 2 arguments, got 1"
+        );
+        assert_eq!(
+            Script::parse("left_click now").unwrap_err(),
+            "line 1: left_click expects 0 arguments, got 1"
+        );
+        assert_eq!(
+            Script::parse("scroll_up 0").unwrap_err(),
+            "line 1: scroll_up needs at least one wheel notch"
+        );
+        assert_eq!(
+            Script::parse("scroll_down 999999999").unwrap_err(),
+            "line 1: scroll amount is too large"
+        );
+    }
+
+    #[test]
+    fn repeat_blocks_must_be_well_formed() {
+        assert_eq!(
+            Script::parse("repeat 2\nleft_click").unwrap_err(),
+            "line 1: repeat is missing its matching end"
+        );
+        assert_eq!(
+            Script::parse("left_click\nend").unwrap_err(),
+            "line 2: end has no matching repeat"
+        );
+        assert_eq!(
+            Script::parse("repeat 2\nend").unwrap_err(),
+            "line 1: repeat has an empty body; put at least one command before end"
+        );
+        assert_eq!(
+            Script::parse("repeat 0\nleft_click\nend").unwrap_err(),
+            "line 1: repeat count must be at least 1"
+        );
+        assert_eq!(
+            Script::parse("repeat 1000001\nleft_click\nend").unwrap_err(),
+            "line 1: repeat count must not exceed 1000000"
+        );
+    }
+
+    #[test]
+    fn nesting_depth_is_limited() {
+        let mut source = String::new();
+        for _ in 0..=MAX_REPEAT_DEPTH {
+            source.push_str("repeat 1\n");
+        }
+        source.push_str("left_click\n");
+        for _ in 0..=MAX_REPEAT_DEPTH {
+            source.push_str("end\n");
+        }
+
+        assert_eq!(
+            Script::parse(&source).unwrap_err(),
+            format!(
+                "line {}: repeat blocks are nested too deeply (maximum {MAX_REPEAT_DEPTH})",
+                MAX_REPEAT_DEPTH + 1
+            )
+        );
+    }
+
+    #[test]
+    fn command_names_are_case_insensitive() {
+        let script = Script::parse("LEFT_CLICK\nDelay 20\nScroll_Up 1").unwrap();
+        assert_eq!(
+            script.steps(),
+            &[
+                Step::Click(MouseButton::Left),
+                Step::Delay(Duration::from_millis(20)),
+                Step::Scroll {
+                    up: true,
+                    notches: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bundled_example_scripts_parse() {
+        assert!(Script::parse(include_str!("../scripts/click-and-scroll.msck")).is_ok());
+        assert!(Script::parse(include_str!("../scripts/drag.msck")).is_ok());
+    }
+
+    #[test]
+    fn load_reports_missing_files_in_readable_language() {
+        let path = std::env::temp_dir().join("mouseclicktool-script-that-does-not-exist.msck");
+        let error = Script::load(path.to_str().unwrap()).unwrap_err();
+        assert!(error.starts_with("Could not open script"), "{error}");
+    }
+
+    #[test]
+    fn load_reads_utf8_files_and_prefixes_parse_errors_with_the_path() {
+        let unique = format!(
+            "mouseclicktool-script-test-{}-{}.msck",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let valid = std::env::temp_dir().join(format!("{unique}.valid"));
+        fs::write(&valid, "left_click\n").unwrap();
+        let parsed = Script::load(valid.to_str().unwrap()).unwrap();
+        assert_eq!(parsed.steps(), &[Step::Click(MouseButton::Left)]);
+        let _ = fs::remove_file(valid);
+
+        let invalid = std::env::temp_dir().join(format!("{unique}.invalid"));
+        fs::write(&invalid, "left_click\nfly away\n").unwrap();
+        let error = Script::load(invalid.to_str().unwrap()).unwrap_err();
+        assert!(error.starts_with("Script \""), "{error}");
+        assert!(error.contains("line 2: unknown command"), "{error}");
+        let _ = fs::remove_file(invalid);
+    }
+}

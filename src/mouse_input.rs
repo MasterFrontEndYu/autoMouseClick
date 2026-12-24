@@ -1,7 +1,10 @@
-//! Thin wrapper around Windows' `SendInput`.
+//! Thin wrapper around Windows' `SendInput` and `SetCursorPos`.
 //!
-//! Everything here injects at the current cursor position: the control panel does not ask for
-//! coordinates, and moving the mouse is deliberately not part of clicking.
+//! Clicking and scrolling act at the current cursor position. Only an explicit script `move`
+//! command changes that position; none of the built-in modes move the pointer.
+
+/// One wheel notch. Windows' `mouseData` carries multiples of this value.
+pub const WHEEL_DELTA: i32 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -28,6 +31,27 @@ pub fn click(button: MouseButton) -> Result<(), String> {
     {
         let _ = button;
         Err("Mouse input is currently implemented for Windows only.".to_owned())
+    }
+}
+
+/// Moves the pointer to an absolute position in virtual-screen pixels. Coordinates may be
+/// negative when a monitor is placed to the left of or above the primary monitor.
+pub fn move_to(x: i32, y: i32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+        // SAFETY: SetCursorPos has no pointer arguments and no other preconditions.
+        match unsafe { SetCursorPos(x, y) } {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("Could not move the pointer to ({x}, {y}): {error}")),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        Err("Moving the mouse is currently implemented for Windows only.".to_owned())
     }
 }
 

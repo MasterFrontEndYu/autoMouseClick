@@ -12,13 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cpui::{Date, Time, Waker};
 
 use crate::config::{ClickConfig, ScriptMode};
-use crate::mouse_input::{self, MouseButton};
+use crate::mouse_input::{self, MouseButton, WHEEL_DELTA};
+use crate::script::{Script, Step};
 
 /// Time given to move the pointer away after Start is clicked. The global hotkey skips it.
 pub const BUTTON_START_DELAY: Duration = Duration::from_secs(3);
-
-/// One wheel notch. The windows messages carry multiples of this value.
-const WHEEL_DELTA: i32 = 120;
 
 /// Windows' 0.8–1.2 interval multiplier for Random jitter.
 const JITTER_MIN: f64 = 0.8;
@@ -34,20 +32,38 @@ pub struct ClickTask {
     pub random_jitter: bool,
     pub schedule: Option<(Date, Time)>,
     pub program_path: String,
+    /// Present only for [`ScriptMode::Custom`]. The script is loaded and parsed before the
+    /// worker starts, so a bad file cannot leave a half-finished job behind.
+    pub script: Option<Script>,
     start_delay: Duration,
 }
 
 impl ClickTask {
-    pub fn from_config(config: &ClickConfig) -> Self {
-        Self {
+    /// Snapshots the form. For Custom scripts this also loads and validates the chosen file, so
+    /// changing the form or the file afterwards cannot affect the job that is about to run.
+    pub fn from_config(config: &ClickConfig) -> Result<Self, String> {
+        let script = if config.script_mode == ScriptMode::Custom {
+            let path = config.script_file.trim();
+            if path.is_empty() {
+                return Err("Choose a script file first.".to_owned());
+            }
+            Some(Script::load(path)?)
+        } else {
+            None
+        };
+
+        let task = Self {
             mode: config.script_mode,
             interval: Duration::from_millis(u64::from(config.interval)),
             count: config.click_count,
             random_jitter: config.random_jitter,
             schedule: config.trigger_date.zip(config.trigger_time),
             program_path: config.program_path.clone(),
+            script,
             start_delay: Duration::ZERO,
-        }
+        };
+        task.validate()?;
+        Ok(task)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -71,10 +87,13 @@ impl ClickTask {
                 }
                 Ok(())
             }
-            ScriptMode::Custom => Err(
-                "Custom scripts are not wired up yet. Choose a mouse mode or Launch program."
-                    .to_owned(),
-            ),
+            ScriptMode::Custom => {
+                if self.script.is_some() {
+                    Ok(())
+                } else {
+                    Err("The custom script has not been loaded.".to_owned())
+                }
+            }
         }
     }
 }
@@ -82,7 +101,8 @@ impl ClickTask {
 /// What a finished worker tells the interface thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobReport {
-    /// Number of clicks or wheel notches that were injected successfully.
+    /// Successful units of work: clicks/notches for built-in modes, or executed script
+    /// commands (including waits and moves) for Custom.
     pub completed: u32,
     pub cancelled: bool,
     pub error: Option<String>,
@@ -160,9 +180,8 @@ impl Automation {
             return Err("A click job is already running.".to_owned());
         }
 
-        let mut task = ClickTask::from_config(config);
+        let mut task = ClickTask::from_config(config)?;
         task.start_delay = delay;
-        task.validate()?;
 
         let (cancel, cancel_rx) = mpsc::channel::<()>();
         let events = self
@@ -255,10 +274,10 @@ fn execute(task: ClickTask, cancel: &Receiver<()>) -> JobReport {
             Ok(()) => JobReport::finished(1),
             Err(error) => JobReport::failed(0, error),
         },
-        ScriptMode::Custom => JobReport::failed(
-            0,
-            "Custom scripts are not wired up yet. Choose a mouse mode or Launch program.",
-        ),
+        ScriptMode::Custom => match task.script.as_ref() {
+            Some(script) => run_script(script, cancel),
+            None => JobReport::failed(0, "The custom script has not been loaded."),
+        },
     }
 }
 
@@ -313,6 +332,215 @@ fn run_hold(button: MouseButton, cancel: &Receiver<()>) -> JobReport {
     match mouse_input::release(button) {
         Ok(()) => JobReport::cancelled(0),
         Err(error) => JobReport::failed(0, format!("Could not release the mouse button: {error}")),
+    }
+}
+
+/// Runs a parsed custom script once, from top to bottom. Every script is self-timed through
+/// its `delay` and `repeat` commands, so the form's interval, count and jitter are not used.
+/// Cancellation is checked before every command and while waiting, which also covers loops
+/// made only of instant actions such as clicks and moves.
+fn run_script(script: &Script, cancel: &Receiver<()>) -> JobReport {
+    let mut held = HeldButtons::default();
+    let mut completed = 0u32;
+    let outcome = run_steps(script.steps(), cancel, &mut held, &mut completed);
+
+    let unfinished = held.any();
+    let release_error = held.release_all().err();
+    match outcome {
+        Ok(()) => {
+            if let Some(error) = release_error {
+                JobReport::failed(
+                    completed,
+                    format!("Could not release a held mouse button: {error}"),
+                )
+            } else if unfinished {
+                JobReport::failed(
+                    completed,
+                    "The script ended with a mouse button still held. Add the matching left_up or right_up.".to_owned(),
+                )
+            } else {
+                JobReport::finished(completed)
+            }
+        }
+        Err(ScriptStop::Cancelled) => JobReport {
+            completed,
+            cancelled: true,
+            error: release_error
+                .map(|error| format!("Could not release a held mouse button after Stop: {error}")),
+        },
+        Err(ScriptStop::Failed(error)) => {
+            let error = match release_error {
+                Some(release_error) => format!(
+                    "{error} Also, a held mouse button could not be released: {release_error}"
+                ),
+                None => error,
+            };
+            JobReport::failed(completed, error)
+        }
+    }
+}
+
+enum ScriptStop {
+    Cancelled,
+    Failed(String),
+}
+
+fn run_steps(
+    steps: &[Step],
+    cancel: &Receiver<()>,
+    held: &mut HeldButtons,
+    completed: &mut u32,
+) -> Result<(), ScriptStop> {
+    for step in steps {
+        if is_cancelled(cancel) {
+            return Err(ScriptStop::Cancelled);
+        }
+
+        match step {
+            Step::Delay(duration) => {
+                if !wait_for(cancel, *duration) {
+                    return Err(ScriptStop::Cancelled);
+                }
+            }
+            Step::MoveTo { x, y } => {
+                mouse_input::move_to(*x, *y).map_err(ScriptStop::Failed)?;
+            }
+            Step::Click(button) => {
+                // A click sends both down and up. It would silently release a button held by
+                // an earlier *_down command without updating that state, so reject the mix.
+                if held.is_held(*button) {
+                    return Err(ScriptStop::Failed(format!(
+                        "{}_click cannot run while the {} button is held. Release it with {}_up first.",
+                        button_name(*button),
+                        button_name(*button),
+                        button_name(*button),
+                    )));
+                }
+                mouse_input::click(*button).map_err(ScriptStop::Failed)?;
+            }
+            Step::Press(button) => {
+                held.press(*button).map_err(ScriptStop::Failed)?;
+            }
+            Step::Release(button) => {
+                held.release(*button).map_err(ScriptStop::Failed)?;
+            }
+            Step::Scroll { up, notches } => {
+                let notches = i32::try_from(*notches)
+                    .map_err(|_| ScriptStop::Failed("Scroll amount is too large.".to_owned()))?;
+                let delta = notches
+                    .checked_mul(WHEEL_DELTA)
+                    .ok_or_else(|| ScriptStop::Failed("Scroll amount is too large.".to_owned()))?;
+                let delta = if *up { delta } else { -delta };
+                mouse_input::wheel(delta).map_err(ScriptStop::Failed)?;
+            }
+            Step::Repeat { times, body } => {
+                for _ in 0..*times {
+                    if is_cancelled(cancel) {
+                        return Err(ScriptStop::Cancelled);
+                    }
+                    run_steps(body, cancel, held, completed)?;
+                }
+                // A repeat block is structure, not a unit of work; its body updates the count.
+                continue;
+            }
+        }
+        *completed = (*completed).saturating_add(1);
+    }
+    Ok(())
+}
+
+fn is_cancelled(cancel: &Receiver<()>) -> bool {
+    match cancel.try_recv() {
+        Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
+        Err(mpsc::TryRecvError::Empty) => false,
+    }
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+    }
+}
+
+/// Tracks buttons pressed by `*_down` so every exit path (normal end, cancellation or an input
+/// error) releases them. Methods only change a flag after the corresponding Windows call
+/// succeeds; `Drop` is the final safety net if the script thread unwinds.
+#[derive(Default)]
+struct HeldButtons {
+    left: bool,
+    right: bool,
+}
+
+impl HeldButtons {
+    fn is_held(&self, button: MouseButton) -> bool {
+        match button {
+            MouseButton::Left => self.left,
+            MouseButton::Right => self.right,
+        }
+    }
+
+    fn set(&mut self, button: MouseButton, held: bool) {
+        match button {
+            MouseButton::Left => self.left = held,
+            MouseButton::Right => self.right = held,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.left || self.right
+    }
+
+    fn press(&mut self, button: MouseButton) -> Result<(), String> {
+        if self.is_held(button) {
+            return Err(format!(
+                "{}_down cannot run while the {} button is already held.",
+                button_name(button),
+                button_name(button)
+            ));
+        }
+        mouse_input::press(button)?;
+        self.set(button, true);
+        Ok(())
+    }
+
+    fn release(&mut self, button: MouseButton) -> Result<(), String> {
+        if !self.is_held(button) {
+            return Err(format!(
+                "{}_up has no matching {}_down.",
+                button_name(button),
+                button_name(button)
+            ));
+        }
+        mouse_input::release(button)?;
+        self.set(button, false);
+        Ok(())
+    }
+
+    /// Releases anything still held. Both buttons are attempted even when one call fails, so a
+    /// failure on one does not keep the other button down. The flag stays set on failure and
+    /// `Drop` retries it.
+    fn release_all(&mut self) -> Result<(), String> {
+        let mut first_error = None;
+        for button in [MouseButton::Left, MouseButton::Right] {
+            if self.is_held(button) {
+                match mouse_input::release(button) {
+                    Ok(()) => self.set(button, false),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for HeldButtons {
+    fn drop(&mut self) {
+        let _ = self.release_all();
     }
 }
 
@@ -515,6 +743,7 @@ mod tests {
             random_jitter: true,
             schedule: None,
             program_path: String::new(),
+            script: None,
             start_delay: Duration::ZERO,
         };
 
@@ -539,6 +768,7 @@ mod tests {
             random_jitter: false,
             schedule: None,
             program_path: String::new(),
+            script: None,
             start_delay: Duration::ZERO,
         };
         for _ in 0..10 {
@@ -585,7 +815,7 @@ mod tests {
     #[test]
     fn normal_click_modes_need_a_positive_interval_and_count() {
         let config = ClickConfig::default();
-        let mut task = ClickTask::from_config(&config);
+        let mut task = ClickTask::from_config(&config).unwrap();
         assert!(task.validate().is_ok());
 
         task.count = 0;
@@ -596,16 +826,132 @@ mod tests {
     }
 
     #[test]
-    fn program_launch_requires_a_path_and_custom_scripts_are_explicitly_unsupported() {
+    fn program_launch_requires_a_path() {
         let mut config = ClickConfig {
             script_mode: ScriptMode::LaunchProgram,
             ..ClickConfig::default()
         };
-        assert!(ClickTask::from_config(&config).validate().is_err());
+        assert!(ClickTask::from_config(&config).is_err());
         config.program_path = "C:\\Windows\\notepad.exe".to_owned();
-        assert!(ClickTask::from_config(&config).validate().is_ok());
+        assert!(ClickTask::from_config(&config).is_ok());
+    }
 
-        config.script_mode = ScriptMode::Custom;
-        assert!(ClickTask::from_config(&config).validate().is_err());
+    #[test]
+    fn custom_scripts_need_a_path_and_a_parsed_script() {
+        let mut config = ClickConfig {
+            script_mode: ScriptMode::Custom,
+            ..ClickConfig::default()
+        };
+        assert_eq!(
+            ClickTask::from_config(&config).unwrap_err(),
+            "Choose a script file first."
+        );
+        config.script_file = "a-script-that-does-not-exist.msck".to_owned();
+        assert!(
+            ClickTask::from_config(&config)
+                .unwrap_err()
+                .starts_with("Could not open script")
+        );
+
+        // A task built by hand (bypassing from_config) must still carry a parsed script.
+        let mut task = ClickTask {
+            mode: ScriptMode::Custom,
+            interval: Duration::from_millis(500),
+            count: 1,
+            random_jitter: false,
+            schedule: None,
+            program_path: String::new(),
+            script: None,
+            start_delay: Duration::ZERO,
+        };
+        assert!(task.validate().is_err());
+        task.script = Some(Script::parse("left_click").unwrap());
+        assert!(task.validate().is_ok());
+    }
+
+    #[test]
+    fn custom_scripts_are_snapshotted_from_the_chosen_file() {
+        let path = std::env::temp_dir().join(format!(
+            "mouseclicktool-clicker-script-test-{}-{}.msck",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "delay 10\nleft_click\n").unwrap();
+        let config = ClickConfig {
+            script_mode: ScriptMode::Custom,
+            script_file: path.to_string_lossy().into_owned(),
+            // These controls do not affect a custom script; it still starts even with an
+            // interval or count that would be invalid for the built-in click modes.
+            interval: 0,
+            click_count: 0,
+            ..ClickConfig::default()
+        };
+        let task = ClickTask::from_config(&config).unwrap();
+        assert_eq!(task.mode, ScriptMode::Custom);
+        assert_eq!(
+            task.script.unwrap().steps(),
+            &[
+                Step::Delay(Duration::from_millis(10)),
+                Step::Click(MouseButton::Left)
+            ]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn script_loops_execute_and_count_their_nested_commands() {
+        let script = Script::parse(concat!(
+            "delay 0\n",
+            "repeat 3\n",
+            "  delay 0\n",
+            "end\n",
+            "repeat 2\n",
+            "  repeat 2\n",
+            "    delay 0\n",
+            "  end\n",
+            "end\n",
+        ))
+        .unwrap();
+        let (_sender, cancel) = mpsc::channel::<()>();
+        let mut held = HeldButtons::default();
+        let mut completed = 0;
+
+        let result = run_steps(script.steps(), &cancel, &mut held, &mut completed);
+
+        assert!(result.is_ok());
+        assert_eq!(completed, 1 + 3 + 2 * 2);
+        assert!(!held.any());
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_script_delay_and_stops_further_steps() {
+        let script = Script::parse("repeat 1000\n  delay 60000\n  delay 60000\nend").unwrap();
+        let (sender, cancel) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let mut held = HeldButtons::default();
+            let mut completed = 0;
+            let result = run_steps(script.steps(), &cancel, &mut held, &mut completed);
+            (matches!(result, Err(ScriptStop::Cancelled)), completed)
+        });
+
+        // Let the worker enter the first long delay, then drop the controller's sender just
+        // like Automation::stop does. `recv_timeout` must wake at once, not after 60 seconds.
+        thread::sleep(Duration::from_millis(20));
+        drop(sender);
+        let (cancelled, completed) = worker.join().unwrap();
+
+        assert!(cancelled);
+        assert_eq!(completed, 0);
+    }
+
+    #[test]
+    fn a_disconnected_cancel_channel_is_observed_before_instant_steps() {
+        let (sender, cancel) = mpsc::channel::<()>();
+        assert!(!is_cancelled(&cancel));
+        drop(sender);
+        assert!(is_cancelled(&cancel));
     }
 }

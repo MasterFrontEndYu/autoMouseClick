@@ -6,6 +6,7 @@ mod hotkey;
 mod hotkey_record;
 mod i18n;
 mod mouse_input;
+mod script;
 mod theme;
 mod title_bar;
 

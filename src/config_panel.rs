@@ -1,7 +1,7 @@
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
-use crate::config::{ClickConfig, HOTKEYS, Hotkey, SCRIPT_MODES, TargetField};
+use crate::config::{ClickConfig, HOTKEYS, Hotkey, SCRIPT_MODES, ScriptMode, TargetField};
 use crate::hotkey_record::{HotkeyRecorder, RecordEvent, RecorderHint};
 
 /// Horizontal gap between controls in a row.
@@ -81,6 +81,7 @@ impl ConfigPanel {
         .children(|ui| {
             let target_field = config.target_field();
             let target_label_key = config.target_label_key();
+            let custom_script = config.script_mode == ScriptMode::Custom;
             let script_modes: Vec<_> = SCRIPT_MODES
                 .into_iter()
                 .map(|mode| (mode, t!(mode.label_key())))
@@ -107,7 +108,9 @@ impl ConfigPanel {
                                     .small()
                                     .no_steppers()
                                     .w(FIRST_COLUMN_WIDTH)
-                                    .aria_label(t!("interval"));
+                                    .aria_label(t!("interval"))
+                                    // A script carries its own delay/repeat timing.
+                                    .disabled(custom_script);
                                 ui.select(&mut config.script_mode, &script_modes)
                                     .small()
                                     .w(SECOND_COLUMN_WIDTH);
@@ -211,6 +214,14 @@ impl ConfigPanel {
                         ui.text(t!(hint_key))
                             .text_size(theme.font_size_sm)
                             .text_color(hint_color)
+                            .truncate();
+                    });
+            } else if custom_script {
+                ui.container(Style::row().w_fill().items_center())
+                    .children(|ui| {
+                        ui.text(t!("script-timing-hint"))
+                            .text_size(theme.font_size_sm)
+                            .text_color(theme.muted_foreground)
                             .truncate();
                     });
             } else {
