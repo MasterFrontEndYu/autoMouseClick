@@ -1,5 +1,3 @@
-use std::ffi::c_void;
-
 use cpui::{Date, Key, Options, Rect, Style, Ui, Window, t};
 
 /// The calendar gets its own small borderless window, so it can extend below the main window
@@ -59,40 +57,19 @@ fn content_origin(ui: &Ui<'_>) -> Option<(f32, f32)> {
     #[cfg(target_os = "windows")]
     {
         use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-        #[repr(C)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-
-        #[repr(C)]
-        struct WinRect {
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-        }
-
-        unsafe extern "system" {
-            fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
-            fn GetWindowRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
-        }
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
         if let (Ok(handle), Some(outer)) = (ui.window_handle(), ui.window_position())
             && let RawWindowHandle::Win32(native) = handle.as_raw()
         {
-            let hwnd = native.hwnd.get() as *mut c_void;
-            let mut point = Point { x: 0, y: 0 };
-            let mut rect = WinRect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
+            let hwnd = HWND(native.hwnd.get() as *mut std::ffi::c_void);
+            let mut point = POINT { x: 0, y: 0 };
+            let mut rect = RECT::default();
             // SAFETY: both calls only read the geometry of this live window through its handle.
             let ok = unsafe {
-                ClientToScreen(hwnd, &mut point) != 0 && GetWindowRect(hwnd, &mut rect) != 0
+                ClientToScreen(hwnd, &mut point).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok()
             };
             if ok {
                 let scale = ui.scale_factor().max(0.01);

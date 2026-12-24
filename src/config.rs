@@ -1,6 +1,11 @@
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use cpui::{Date, Time, t};
+use cpui::{Date, Key, Time, t};
+
+use crate::clock::LocalNow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptMode {
@@ -27,6 +32,25 @@ impl ScriptMode {
             Self::Custom => "mode-custom",
         }
     }
+
+    const fn setting_value(self) -> &'static str {
+        match self {
+            Self::LeftClick => "left-click",
+            Self::RightClick => "right-click",
+            Self::LeftHold => "left-hold",
+            Self::RightHold => "right-hold",
+            Self::ScrollUp => "scroll-up",
+            Self::ScrollDown => "scroll-down",
+            Self::LaunchProgram => "launch-program",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn from_setting_value(value: &str) -> Option<Self> {
+        SCRIPT_MODES
+            .into_iter()
+            .find(|mode| mode.setting_value() == value)
+    }
 }
 
 /// Every choice, in the order shown in the script-mode select.
@@ -44,6 +68,7 @@ pub const SCRIPT_MODES: [ScriptMode; 8] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetField {
     Count,
+    HoldInfo,
     ProgramPath,
     ScriptFile,
 }
@@ -75,8 +100,43 @@ impl fmt::Display for KeyCombo {
     }
 }
 
-/// Human-readable name for the virtual keys the recorder and the preset hotkeys can produce.
+/// Human-readable name for a virtual key, following the active keyboard layout on Windows.
 fn key_name(virtual_key: u16) -> String {
+    #[cfg(windows)]
+    if let Some(name) = windows_key_name(virtual_key) {
+        return name;
+    }
+    fallback_key_name(virtual_key)
+}
+
+#[cfg(windows)]
+fn windows_key_name(virtual_key: u16) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    };
+
+    // SAFETY: MapVirtualKeyW takes plain integer arguments and has no preconditions.
+    let scan = unsafe { MapVirtualKeyW(u32::from(virtual_key), MAPVK_VK_TO_VSC) };
+    if scan == 0 {
+        return None;
+    }
+    let extended = matches!(
+        virtual_key,
+        0x21..=0x28 | 0x2D | 0x2E | 0x90 | 0x91 | 0xA3 | 0xA5
+    );
+    let lparam = (scan << 16) | if extended { 1 << 24 } else { 0 };
+    let mut buffer = [0u16; 32];
+    // SAFETY: `buffer` is a valid mutable slice for the duration of the call.
+    let len = unsafe { GetKeyNameTextW(lparam as i32, &mut buffer) };
+    if len <= 0 {
+        return None;
+    }
+    let len = (len as usize).min(buffer.len());
+    let name = String::from_utf16_lossy(&buffer[..len]);
+    (!name.is_empty()).then_some(name)
+}
+
+fn fallback_key_name(virtual_key: u16) -> String {
     match virtual_key {
         0x08 => "Backspace".to_owned(),
         0x09 => "Tab".to_owned(),
@@ -110,6 +170,41 @@ fn key_name(virtual_key: u16) -> String {
         0xDE => "'".to_owned(),
         other => format!("VK_{other:02X}"),
     }
+}
+
+/// Single source of truth for the named keys the recorder, presets and settings share.
+pub(crate) fn named_key_virtual_key(key: Key) -> Option<u16> {
+    Some(match key {
+        Key::Backspace => 0x08,
+        Key::Tab => 0x09,
+        Key::Enter => 0x0D,
+        Key::Space => 0x20,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::End => 0x23,
+        Key::Home => 0x24,
+        Key::Left => 0x25,
+        Key::Up => 0x26,
+        Key::Right => 0x27,
+        Key::Down => 0x28,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        // Editing aliases, Escape (reserved for cancelling) and actions have no place in a
+        // global keyboard hotkey.
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,22 +254,22 @@ impl Hotkey {
     }
 
     /// The key sent to `RegisterHotKey`, or `None` while a recording is in progress.
-    pub const fn key_combo(self) -> Option<KeyCombo> {
+    pub fn key_combo(self) -> Option<KeyCombo> {
         let virtual_key = match self {
-            Self::F1 => 0x70,
-            Self::F2 => 0x71,
-            Self::F3 => 0x72,
-            Self::F4 => 0x73,
-            Self::F5 => 0x74,
-            Self::F6 => 0x75,
-            Self::F7 => 0x76,
-            Self::F8 => 0x77,
-            Self::F9 => 0x78,
-            Self::F10 => 0x79,
-            Self::F11 => 0x7A,
-            Self::F12 => 0x7B,
-            Self::Home => 0x24,
-            Self::End => 0x23,
+            Self::F1 => named_key_virtual_key(Key::F1)?,
+            Self::F2 => named_key_virtual_key(Key::F2)?,
+            Self::F3 => named_key_virtual_key(Key::F3)?,
+            Self::F4 => named_key_virtual_key(Key::F4)?,
+            Self::F5 => named_key_virtual_key(Key::F5)?,
+            Self::F6 => named_key_virtual_key(Key::F6)?,
+            Self::F7 => named_key_virtual_key(Key::F7)?,
+            Self::F8 => named_key_virtual_key(Key::F8)?,
+            Self::F9 => named_key_virtual_key(Key::F9)?,
+            Self::F10 => named_key_virtual_key(Key::F10)?,
+            Self::F11 => named_key_virtual_key(Key::F11)?,
+            Self::F12 => named_key_virtual_key(Key::F12)?,
+            Self::Home => named_key_virtual_key(Key::Home)?,
+            Self::End => named_key_virtual_key(Key::End)?,
             Self::Custom(combo) => return Some(combo),
             Self::RecordCustom => return None,
         };
@@ -216,6 +311,7 @@ pub const HOTKEYS: [Hotkey; 14] = [
 ];
 
 /// The values shown in the configuration panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClickConfig {
     pub interval: u32,
     pub script_mode: ScriptMode,
@@ -233,18 +329,34 @@ impl ClickConfig {
     /// Which field takes the third row for the selected script mode.
     pub const fn target_field(&self) -> TargetField {
         match self.script_mode {
+            ScriptMode::LeftClick
+            | ScriptMode::RightClick
+            | ScriptMode::ScrollUp
+            | ScriptMode::ScrollDown => TargetField::Count,
+            ScriptMode::LeftHold | ScriptMode::RightHold => TargetField::HoldInfo,
             ScriptMode::LaunchProgram => TargetField::ProgramPath,
             ScriptMode::Custom => TargetField::ScriptFile,
-            _ => TargetField::Count,
         }
     }
 
     pub const fn target_label_key(&self) -> &'static str {
         match self.target_field() {
             TargetField::Count => "click-count",
+            TargetField::HoldInfo => "hold-behavior",
             TargetField::ProgramPath => "program-path",
             TargetField::ScriptFile => "script-file",
         }
+    }
+
+    /// Whether the mode uses the interval between repeated actions.
+    pub const fn uses_timing(&self) -> bool {
+        matches!(
+            self.script_mode,
+            ScriptMode::LeftClick
+                | ScriptMode::RightClick
+                | ScriptMode::ScrollUp
+                | ScriptMode::ScrollDown
+        )
     }
 
     pub fn start_button_label(&self) -> String {
@@ -254,15 +366,21 @@ impl ClickConfig {
     pub fn stop_button_label(&self) -> String {
         t!("stop", hotkey = self.hotkey.display_label()).to_string()
     }
-}
 
-impl Default for ClickConfig {
-    fn default() -> Self {
+    /// Defaults for a fresh launch. The trigger starts at the program's startup time, so a
+    /// new job starts immediately unless the user schedules a later date or time.
+    fn defaults_with_now(now: Option<LocalNow>) -> Self {
+        let (trigger_date, trigger_time) = now.map_or((None, None), |now| {
+            (
+                Date::new(now.year, now.month, now.day),
+                Time::new(now.hour, now.minute),
+            )
+        });
         Self {
             interval: 500,
             script_mode: ScriptMode::LeftClick,
-            trigger_date: Date::new(2026, 12, 24),
-            trigger_time: Time::new(4, 57),
+            trigger_date,
+            trigger_time,
             click_count: 1000,
             program_path: String::new(),
             script_file: String::new(),
@@ -273,16 +391,242 @@ impl Default for ClickConfig {
     }
 }
 
+impl Default for ClickConfig {
+    fn default() -> Self {
+        Self::defaults_with_now(crate::clock::local_now())
+    }
+}
+
+/// Everything persisted between launches. The trigger date/time is deliberately not saved:
+/// each launch starts with the startup time, and the user can schedule a later one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub config: ClickConfig,
+    pub language: Option<String>,
+}
+
+impl Settings {
+    pub fn current(config: &ClickConfig) -> Self {
+        Self {
+            config: config.clone(),
+            language: cpui::i18n::language(),
+        }
+    }
+
+    pub fn file_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("autoMouseClick").join("settings.ini")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::file_path())
+    }
+
+    /// Reads settings, falling back to defaults for a missing file or invalid entries.
+    pub fn load_from(path: &Path) -> Self {
+        let mut settings = Self {
+            config: ClickConfig::default(),
+            language: None,
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return settings;
+        };
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            settings.apply(key.trim(), value);
+        }
+        settings
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let text = self.to_text();
+        let temporary = path.with_extension("ini.tmp");
+        fs::write(&temporary, text)?;
+        if fs::rename(&temporary, path).is_err() {
+            // Rename can fail on some filesystems when the destination exists.
+            fs::write(path, self.to_text())?;
+            let _ = fs::remove_file(&temporary);
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, key: &str, value: &str) {
+        let value = value.trim();
+        match key {
+            "interval" => {
+                if let Ok(interval) = value.parse::<u32>()
+                    && (1..=3_600_000).contains(&interval)
+                {
+                    self.config.interval = interval;
+                }
+            }
+            "script_mode" => {
+                if let Some(mode) = ScriptMode::from_setting_value(value) {
+                    self.config.script_mode = mode;
+                }
+            }
+            "click_count" => {
+                if let Ok(count) = value.parse::<u32>()
+                    && (1..=1_000_000).contains(&count)
+                {
+                    self.config.click_count = count;
+                }
+            }
+            "program_path" => self.config.program_path = unescape_value(value),
+            "script_file" => self.config.script_file = unescape_value(value),
+            "hotkey" => {
+                if let Some(hotkey) = parse_hotkey(value) {
+                    self.config.hotkey = hotkey;
+                }
+            }
+            "random_jitter" => {
+                if let Ok(enabled) = value.parse::<bool>() {
+                    self.config.random_jitter = enabled;
+                }
+            }
+            "log" => {
+                if let Ok(enabled) = value.parse::<bool>() {
+                    self.config.log = enabled;
+                }
+            }
+            "language" => {
+                let language = unescape_value(value);
+                if !language.is_empty() {
+                    self.language = Some(language);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let config = &self.config;
+        let mut lines = vec![
+            format!("interval={}", config.interval),
+            format!("script_mode={}", config.script_mode.setting_value()),
+            format!("click_count={}", config.click_count),
+            format!("program_path={}", escape_value(&config.program_path)),
+            format!("script_file={}", escape_value(&config.script_file)),
+            format!("hotkey={}", hotkey_setting(config.hotkey)),
+            format!("random_jitter={}", config.random_jitter),
+            format!("log={}", config.log),
+        ];
+        if let Some(language) = &self.language {
+            lines.push(format!("language={}", escape_value(language)));
+        }
+        lines.join("\n") + "\n"
+    }
+}
+
+fn hotkey_setting(hotkey: Hotkey) -> String {
+    match hotkey {
+        Hotkey::Custom(combo) => format!(
+            "Custom:{}:{}:{}:{}",
+            u8::from(combo.ctrl),
+            u8::from(combo.alt),
+            u8::from(combo.shift),
+            combo.virtual_key
+        ),
+        Hotkey::RecordCustom => "F1".to_owned(),
+        preset => preset.label().to_owned(),
+    }
+}
+
+fn parse_hotkey(value: &str) -> Option<Hotkey> {
+    if let Some(preset) = HOTKEYS.into_iter().find(|hotkey| hotkey.label() == value) {
+        return Some(preset);
+    }
+    let rest = value.strip_prefix("Custom:")?;
+    let mut parts = rest.split(':');
+    let ctrl = parse_flag(parts.next()?)?;
+    let alt = parse_flag(parts.next()?)?;
+    let shift = parse_flag(parts.next()?)?;
+    let virtual_key = parts.next()?.parse::<u16>().ok()?;
+    if parts.next().is_some() || virtual_key == 0 {
+        return None;
+    }
+    Some(Hotkey::Custom(KeyCombo {
+        ctrl,
+        alt,
+        shift,
+        virtual_key,
+    }))
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn escape_value(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn unescape_value(text: &str) -> String {
+    let mut unescaped = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            unescaped.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => unescaped.push('\n'),
+            Some('r') => unescaped.push('\r'),
+            Some('\\') => unescaped.push('\\'),
+            Some(other) => {
+                unescaped.push('\\');
+                unescaped.push(other);
+            }
+            None => unescaped.push('\\'),
+        }
+    }
+    unescaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static LANGUAGE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn defaults_match_the_mockup() {
-        let config = ClickConfig::default();
+        let now = LocalNow {
+            year: 2026,
+            month: 12,
+            day: 24,
+            hour: 4,
+            minute: 57,
+            second: 0,
+            millis: 0,
+        };
+        let config = ClickConfig::defaults_with_now(Some(now));
 
         assert_eq!(config.interval, 500);
         assert_eq!(config.script_mode, ScriptMode::LeftClick);
@@ -296,15 +640,40 @@ mod tests {
         assert!(config.script_file.is_empty());
         assert_eq!(config.target_field(), TargetField::Count);
         assert_eq!(config.target_label_key(), "click-count");
+        assert!(config.uses_timing());
+    }
+
+    #[test]
+    fn default_trigger_is_the_launch_time() {
+        #[cfg(windows)]
+        {
+            let before = crate::clock::local_now().expect("local time on Windows");
+            let config = ClickConfig::default();
+            let after = crate::clock::local_now().expect("local time on Windows");
+            let trigger = (config.trigger_date, config.trigger_time);
+            // Allow the minute to roll over between reading the clock and building defaults.
+            let matched = [before, after].iter().any(|now| {
+                trigger
+                    == (
+                        Date::new(now.year, now.month, now.day),
+                        Time::new(now.hour, now.minute),
+                    )
+            });
+            assert!(matched, "trigger {trigger:?} was not the launch time");
+        }
+        #[cfg(not(windows))]
+        {
+            let config = ClickConfig::default();
+            assert_eq!(config.trigger_date, None);
+            assert_eq!(config.trigger_time, None);
+        }
     }
 
     #[test]
     fn start_button_follows_the_selected_hotkey() {
-        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::i18n::translations().install();
+        let _language = crate::i18n::test_support::set("zh-CN");
 
         let mut config = ClickConfig::default();
-        assert!(cpui::i18n::set_language("zh-CN"));
         assert_eq!(config.start_button_label(), "开始 (F1)");
 
         config.hotkey = Hotkey::F2;
@@ -340,6 +709,7 @@ mod tests {
         };
         assert_eq!(launch.target_field(), TargetField::ProgramPath);
         assert_eq!(launch.target_label_key(), "program-path");
+        assert!(!launch.uses_timing());
 
         let custom = ClickConfig {
             script_mode: ScriptMode::Custom,
@@ -347,6 +717,7 @@ mod tests {
         };
         assert_eq!(custom.target_field(), TargetField::ScriptFile);
         assert_eq!(custom.target_label_key(), "script-file");
+        assert!(!custom.uses_timing());
 
         let right_click = ClickConfig {
             script_mode: ScriptMode::RightClick,
@@ -354,5 +725,92 @@ mod tests {
         };
         assert_eq!(right_click.target_field(), TargetField::Count);
         assert_eq!(right_click.target_label_key(), "click-count");
+        assert!(right_click.uses_timing());
+
+        for mode in [ScriptMode::LeftHold, ScriptMode::RightHold] {
+            let hold = ClickConfig {
+                script_mode: mode,
+                ..ClickConfig::default()
+            };
+            assert_eq!(hold.target_field(), TargetField::HoldInfo);
+            assert_eq!(hold.target_label_key(), "hold-behavior");
+            assert!(!hold.uses_timing());
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_through_a_file() {
+        let path = std::env::temp_dir().join(format!(
+            "autoMouseClick-settings-test-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let combo = KeyCombo {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            virtual_key: 0x4B,
+        };
+        let settings = Settings {
+            config: ClickConfig {
+                interval: 250,
+                script_mode: ScriptMode::Custom,
+                trigger_date: Some(Date::new(2099, 1, 1).unwrap()),
+                trigger_time: Some(Time::new(1, 2).unwrap()),
+                click_count: 42,
+                program_path: "C:\\Program Files\\app.exe".to_owned(),
+                script_file: "C:\\scripts\\a=b\\test.msck".to_owned(),
+                hotkey: Hotkey::Custom(combo),
+                random_jitter: false,
+                log: true,
+            },
+            language: Some("zh-CN".to_owned()),
+        };
+
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.config.interval, 250);
+        assert_eq!(loaded.config.script_mode, ScriptMode::Custom);
+        assert_eq!(loaded.config.click_count, 42);
+        assert_eq!(loaded.config.program_path, "C:\\Program Files\\app.exe");
+        assert_eq!(loaded.config.script_file, "C:\\scripts\\a=b\\test.msck");
+        assert_eq!(loaded.config.hotkey, Hotkey::Custom(combo));
+        assert!(!loaded.config.random_jitter);
+        assert!(loaded.config.log);
+        assert_eq!(loaded.language.as_deref(), Some("zh-CN"));
+        // The trigger is not persisted; it starts at this launch's time instead.
+        assert_ne!(
+            loaded.config.trigger_date,
+            Some(Date::new(2099, 1, 1).unwrap())
+        );
+    }
+
+    #[test]
+    fn settings_ignore_invalid_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "autoMouseClick-settings-invalid-test-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(
+            &path,
+            "interval=0\nscript_mode=nope\nhotkey=Custom:2:0:0:65\nunknown=1\n",
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path);
+        let _ = fs::remove_file(&path);
+
+        let defaults = ClickConfig::default();
+        assert_eq!(loaded.config.interval, defaults.interval);
+        assert_eq!(loaded.config.script_mode, defaults.script_mode);
+        assert_eq!(loaded.config.hotkey, defaults.hotkey);
     }
 }

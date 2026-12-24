@@ -3,6 +3,8 @@
 //! Clicking and scrolling act at the current cursor position. Only an explicit script `move`
 //! command changes that position; none of the built-in modes move the pointer.
 
+use cpui::t;
+
 /// One wheel notch. Windows' `mouseData` carries multiples of this value.
 pub const WHEEL_DELTA: i32 = 120;
 
@@ -10,28 +12,6 @@ pub const WHEEL_DELTA: i32 = 120;
 pub enum MouseButton {
     Left,
     Right,
-}
-
-/// Sends a complete press + release pair in one `SendInput` call.
-pub fn click(button: MouseButton) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        };
-
-        let (down, up) = match button {
-            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        };
-        send(&[mouse_input(down, 0), mouse_input(up, 0)])
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = button;
-        Err("Mouse input is currently implemented for Windows only.".to_owned())
-    }
 }
 
 /// Moves the pointer to an absolute position in virtual-screen pixels. Coordinates may be
@@ -44,14 +24,20 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
         // SAFETY: SetCursorPos has no pointer arguments and no other preconditions.
         match unsafe { SetCursorPos(x, y) } {
             Ok(()) => Ok(()),
-            Err(error) => Err(format!("Could not move the pointer to ({x}, {y}): {error}")),
+            Err(error) => Err(t!(
+                "error-move-failed",
+                x = x,
+                y = y,
+                detail = error.to_string()
+            )
+            .to_string()),
         }
     }
 
     #[cfg(not(windows))]
     {
         let _ = (x, y);
-        Err("Moving the mouse is currently implemented for Windows only.".to_owned())
+        Err(t!("error-move-windows-only").to_string())
     }
 }
 
@@ -73,7 +59,7 @@ pub fn press(button: MouseButton) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = button;
-        Err("Mouse input is currently implemented for Windows only.".to_owned())
+        Err(t!("error-mouse-windows-only").to_string())
     }
 }
 
@@ -95,7 +81,7 @@ pub fn release(button: MouseButton) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = button;
-        Err("Mouse input is currently implemented for Windows only.".to_owned())
+        Err(t!("error-mouse-windows-only").to_string())
     }
 }
 
@@ -111,7 +97,7 @@ pub fn wheel(delta: i32) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = delta;
-        Err("Mouse input is currently implemented for Windows only.".to_owned())
+        Err(t!("error-mouse-windows-only").to_string())
     }
 }
 
@@ -152,9 +138,13 @@ fn send(inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result
     if sent as usize == expected {
         Ok(())
     } else {
-        let error = std::io::Error::last_os_error();
-        Err(format!(
-            "SendInput injected {sent} of {expected} events: {error}"
-        ))
+        let detail = std::io::Error::last_os_error().to_string();
+        Err(t!(
+            "error-send-input",
+            sent = sent,
+            expected = expected,
+            detail = detail
+        )
+        .to_string())
     }
 }

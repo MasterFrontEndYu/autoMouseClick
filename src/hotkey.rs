@@ -2,22 +2,16 @@
 //!
 //! `RegisterHotKey` attaches a hotkey to the calling *thread's* message queue, not to a window.
 //! CPUI's event loop owns the UI thread, so the hotkey lives on a small listener thread that
-//! polls its queue and wakes the app through a [`Waker`]. A new selection stops the old listener
-//! (which unregisters its key) before a new one is created.
+//! waits on its message queue and wakes the app through a [`Waker`]. A new selection stops the
+//! old listener (which unregisters its key) before a new one is created.
 //!
 //! The service accepts any [`KeyCombo`], so presets and user-recorded combinations go through
 //! the same registration path. Passing `None` suspends it while the interface is recording.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-#[cfg(windows)]
-use std::thread;
 use std::thread::JoinHandle;
-#[cfg(windows)]
-use std::time::Duration;
 
-use cpui::Waker;
+use cpui::{Waker, t};
 
 use crate::config::KeyCombo;
 
@@ -30,7 +24,8 @@ pub struct HotkeyService {
 }
 
 struct Active {
-    stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -48,14 +43,16 @@ impl HotkeyService {
 
     /// Makes `combo` the active global hotkey, or suspends global hotkeys when it is `None`.
     /// Rebinding is synchronous so an error can be shown immediately, and so the previous key is
-    /// unregistered before the new one is tried.
+    /// unregistered before the new one is tried. If the new key cannot be registered, the
+    /// previously requested key is restored when possible.
     pub fn rebind(&mut self, combo: Option<KeyCombo>) -> Result<(), String> {
         if self.requested == combo && (combo.is_none() || self.active.is_some()) {
             return Ok(());
         }
 
+        let previous = self.requested;
         self.stop_active();
-        self.requested = combo;
+        self.requested = None;
 
         let Some(combo) = combo else {
             return Ok(());
@@ -63,16 +60,37 @@ impl HotkeyService {
 
         #[cfg(windows)]
         {
-            let active = spawn_listener(combo, self.waker.clone(), self.press_sender.clone())?;
-            self.active = Some(active);
-            Ok(())
+            match spawn_listener(combo, self.waker.clone(), self.press_sender.clone()) {
+                Ok(active) => {
+                    self.active = Some(active);
+                    self.requested = Some(combo);
+                    Ok(())
+                }
+                Err(error) => {
+                    if let Some(previous) = previous
+                        && previous != combo
+                        && let Ok(active) =
+                            spawn_listener(previous, self.waker.clone(), self.press_sender.clone())
+                    {
+                        self.active = Some(active);
+                        self.requested = Some(previous);
+                    }
+                    Err(error)
+                }
+            }
         }
 
         #[cfg(not(windows))]
         {
             let _ = combo;
-            Err("Global hotkeys are currently implemented for Windows only.".to_owned())
+            Err(t!("error-hotkeys-windows-only").to_string())
         }
+    }
+
+    /// Whether a key is currently registered with Windows. Used by the UI to decide whether a
+    /// failed rebind was automatically rolled back or still needs to be tried again.
+    pub fn has_active(&self) -> bool {
+        self.active.is_some()
     }
 
     /// Returns how many hotkey presses arrived since the previous call. Called from the UI thread.
@@ -82,7 +100,18 @@ impl HotkeyService {
 
     fn stop_active(&mut self) {
         if let Some(mut active) = self.active.take() {
-            active.stop.store(true, Ordering::Release);
+            #[cfg(windows)]
+            {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+                // SAFETY: posting a plain stop message to a live thread has no pointer
+                // preconditions; the message queue exists before the thread reports ready.
+                unsafe {
+                    let _ =
+                        PostThreadMessageW(active.thread_id, STOP_MESSAGE, WPARAM(0), LPARAM(0));
+                }
+            }
             if let Some(thread) = active.thread.take() {
                 let _ = thread.join();
             }
@@ -100,23 +129,24 @@ impl Drop for HotkeyService {
 const HOTKEY_ID: i32 = 0x233;
 
 #[cfg(windows)]
+const STOP_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+#[cfg(windows)]
 fn spawn_listener(
     combo: KeyCombo,
     waker: Waker,
     press_sender: Sender<()>,
 ) -> Result<Active, String> {
-    let (ready_sender, ready) = mpsc::channel::<Result<(), String>>();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
+    let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
 
-    let thread = thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("auto-mouse-hotkey".to_owned())
-        .spawn(move || listener(combo, waker, press_sender, thread_stop, ready_sender))
-        .map_err(|error| format!("Could not start the hotkey thread: {error}"))?;
+        .spawn(move || listener(combo, waker, press_sender, ready_sender))
+        .map_err(|error| t!("error-start-hotkey-thread", detail = error.to_string()).to_string())?;
 
     match ready.recv() {
-        Ok(Ok(())) => Ok(Active {
-            stop,
+        Ok(Ok(thread_id)) => Ok(Active {
+            thread_id,
             thread: Some(thread),
         }),
         Ok(Err(error)) => {
@@ -125,7 +155,7 @@ fn spawn_listener(
         }
         Err(_) => {
             let _ = thread.join();
-            Err("The hotkey thread stopped before registering its key.".to_owned())
+            Err(t!("error-hotkey-thread-stopped").to_string())
         }
     }
 }
@@ -135,14 +165,16 @@ fn listener(
     combo: KeyCombo,
     waker: Waker,
     press_sender: Sender<()>,
-    stop: Arc<AtomicBool>,
-    ready: Sender<Result<(), String>>,
+    ready: Sender<Result<u32, String>>,
 ) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
         UnregisterHotKey,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_HOTKEY,
+    };
 
     // MOD_NOREPEAT prevents one held key or held combination from toggling repeatedly.
     let mut modifiers = MOD_NOREPEAT;
@@ -157,36 +189,43 @@ fn listener(
     }
     let modifiers: HOT_KEY_MODIFIERS = modifiers;
 
+    // Create this thread's message queue before reporting the thread id, so the UI thread can
+    // always post STOP_MESSAGE even if registration fails a moment later.
+    let mut message = MSG::default();
+    // SAFETY: `message` is valid for the call; no window is needed to create a thread queue.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+
     let registered =
         unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
-        let _ = ready.send(Err(format!(
-            "Hotkey {combo} could not be registered (it may already be used by another app): {error}"
-        )));
+        let _ = ready.send(Err(t!(
+            "error-hotkey-register",
+            combo = combo.to_string(),
+            detail = error.to_string()
+        )
+        .to_string()));
         return;
     }
-    let _ = ready.send(Ok(()));
 
-    let mut message = MSG::default();
-    while !stop.load(Ordering::Acquire) {
-        let mut handled = false;
-        loop {
-            // SAFETY: `message` is a valid MSG for the duration of the call and this thread
-            // owns its message queue (RegisterHotKey created it above).
-            let available = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
-            if available.0 == 0 {
-                break;
-            }
-            handled = true;
-            if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
-                let _ = press_sender.send(());
-                waker.wake();
-            }
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let _ = ready.send(Ok(thread_id));
+
+    loop {
+        // SAFETY: `message` is a valid MSG and this thread owns its message queue.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 == 0 || result.0 == -1 {
+            // WM_QUIT or a message retrieval error.
+            break;
         }
-        if !handled {
-            // Polling keeps the listener independent of CPUI's event loop. 15 ms is below what
-            // a person notices and costs effectively no CPU while the app sits idle.
-            thread::sleep(Duration::from_millis(15));
+        if message.message == STOP_MESSAGE {
+            break;
+        }
+        if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
+            let _ = press_sender.send(());
+            waker.wake();
         }
     }
 

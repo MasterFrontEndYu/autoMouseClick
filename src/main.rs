@@ -1,5 +1,8 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod calendar_popup;
 mod clicker;
+mod clock;
 mod config;
 mod config_panel;
 mod hotkey;
@@ -10,12 +13,13 @@ mod script;
 mod theme;
 mod title_bar;
 
+use std::path::Path;
 use std::time::Duration;
 
 use cpui::{App, AppControl, Options, Style, TextScale, Ui, Waker, t};
 
 use crate::clicker::Automation;
-use crate::config::{ClickConfig, Hotkey};
+use crate::config::{ClickConfig, Hotkey, Settings};
 use crate::config_panel::ConfigPanel;
 use crate::hotkey::HotkeyService;
 use crate::hotkey_record::HotkeyRecorder;
@@ -40,18 +44,39 @@ const CARD_HEIGHT: f32 = CONTENT_HEIGHT + WINDOW_TOP_BORDER + WINDOW_SIDE_BORDER
 const WINDOW_WIDTH: f32 = CARD_WIDTH + 2.0 * SHADOW_PADDING;
 const WINDOW_HEIGHT: f32 = CARD_HEIGHT + 2.0 * SHADOW_PADDING;
 
-#[derive(Default)]
-struct MouseClickTool {
+struct AutoMouseClick {
     config: ClickConfig,
     calendar_armed: bool,
     automation: Automation,
     hotkeys: Option<HotkeyService>,
     hotkey_requested: Option<Hotkey>,
+    /// The last hotkey Windows actually registered. A failed change rolls back to this so the
+    /// Start/Stop key keeps working.
+    hotkey_working: Option<Hotkey>,
     hotkey_recorder: HotkeyRecorder,
     notice: Option<String>,
+    last_saved: Settings,
+    /// The last settings whose save was attempted. On failure this prevents retrying every
+    /// frame and spamming the notice; changing any setting allows a new attempt.
+    last_save_attempt: Option<Settings>,
 }
 
-impl MouseClickTool {
+impl AutoMouseClick {
+    fn new(settings: Settings) -> Self {
+        Self {
+            config: settings.config.clone(),
+            calendar_armed: false,
+            automation: Automation::new(),
+            hotkeys: None,
+            hotkey_requested: None,
+            hotkey_working: None,
+            hotkey_recorder: HotkeyRecorder::default(),
+            notice: None,
+            last_saved: settings,
+            last_save_attempt: None,
+        }
+    }
+
     /// The button and the hotkey are the same switch: an idle app starts a job and an active
     /// app asks the worker to stop. Clicking the button waits three seconds; the hotkey does not.
     fn toggle(&mut self, waker: Waker, delay: Duration) {
@@ -60,6 +85,10 @@ impl MouseClickTool {
             waker.wake();
             return;
         }
+
+        // Give a hotkey that failed to register earlier another chance when the user presses
+        // Start. If it is already registered this is a no-op in `sync_hotkey`.
+        self.hotkey_requested = None;
 
         if let Err(error) = self.automation.start(&self.config, waker.clone(), delay) {
             self.notice = Some(error);
@@ -74,20 +103,77 @@ impl MouseClickTool {
             return;
         }
 
-        self.hotkey_requested = Some(desired);
         let service = self
             .hotkeys
             .get_or_insert_with(|| HotkeyService::new(waker.clone()));
         // RecordCustom resolves to None, which suspends global hotkeys until a combination has
         // been captured or Escape restores the previous choice.
-        if let Err(error) = service.rebind(desired.key_combo()) {
-            self.notice = Some(error);
-            waker.wake();
+        match service.rebind(desired.key_combo()) {
+            Ok(()) => {
+                self.hotkey_requested = Some(desired);
+                if desired != Hotkey::RecordCustom {
+                    self.hotkey_working = Some(desired);
+                }
+            }
+            Err(error) => {
+                self.notice = Some(error);
+                if let Some(previous) = self.hotkey_working {
+                    if previous == desired {
+                        // The rollback key failed too; stop retrying every frame.
+                        self.hotkey_requested = Some(desired);
+                    } else {
+                        self.config.hotkey = previous;
+                        self.hotkey_requested = if service.has_active() {
+                            Some(previous)
+                        } else {
+                            None
+                        };
+                    }
+                } else {
+                    // No previously working key to fall back to. Keep the selection visible, but
+                    // do not spam the same error every frame; the next Start click retries.
+                    self.hotkey_requested = Some(desired);
+                }
+                waker.wake();
+            }
         }
+    }
+
+    /// Saves changed settings. While recording a hotkey, the form temporarily holds
+    /// `RecordCustom`; persistence is paused so exiting then cannot replace the confirmed key
+    /// with the placeholder.
+    fn persist_to(&mut self, path: &Path) -> Option<Result<(), String>> {
+        if self.hotkey_recorder.is_recording() || self.config.hotkey == Hotkey::RecordCustom {
+            return None;
+        }
+        let settings = Settings::current(&self.config);
+        if self.last_saved == settings || self.last_save_attempt.as_ref() == Some(&settings) {
+            return None;
+        }
+        self.last_save_attempt = Some(settings.clone());
+        match settings.save_to(path) {
+            Ok(()) => {
+                self.last_saved = settings;
+                self.last_save_attempt = None;
+                Some(Ok(()))
+            }
+            Err(error) => {
+                let message = t!("error-save-settings", detail = error.to_string()).to_string();
+                eprintln!("{message}");
+                self.notice = Some(message.clone());
+                Some(Err(message))
+            }
+        }
+    }
+
+    /// Returns whether a save was attempted and failed, so `update` can wake the UI for its toast.
+    fn persist(&mut self) -> bool {
+        let path = Settings::file_path();
+        matches!(self.persist_to(&path), Some(Err(_)))
     }
 }
 
-impl App for MouseClickTool {
+impl App for AutoMouseClick {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == calendar_popup::window() {
             // Close on blur, but only after the popup has actually received focus once.
@@ -159,6 +245,7 @@ impl App for MouseClickTool {
                             &mut self.config,
                             &mut self.hotkey_recorder,
                             self.automation.is_active(),
+                            &mut self.notice,
                         );
                     });
                 });
@@ -170,6 +257,7 @@ impl App for MouseClickTool {
             self.toggle(waker.clone(), clicker::BUTTON_START_DELAY);
         }
         self.sync_hotkey(waker.clone());
+        self.persist();
 
         if let Some(notice) = self.notice.take() {
             eprintln!("{notice}");
@@ -201,12 +289,20 @@ impl App for MouseClickTool {
         for _ in 0..presses {
             self.toggle(waker.clone(), Duration::ZERO);
         }
+        if self.persist() {
+            waker.wake();
+        }
     }
 }
 
 fn main() -> Result<(), cpui::Error> {
     // Picks the user's preferred available language and makes it switchable at runtime.
     i18n::translations().install();
+
+    let settings = Settings::load();
+    if let Some(language) = &settings.language {
+        cpui::i18n::set_language(language);
+    }
 
     let options = Options::new(t!("app-title").to_string())
         .size(WINDOW_WIDTH, WINDOW_HEIGHT)
@@ -218,5 +314,98 @@ fn main() -> Result<(), cpui::Error> {
         .text_scale(TextScale::Fixed(1.0))
         .theme(theme::app_theme());
 
-    cpui::run(options, MouseClickTool::default())
+    cpui::run(options, AutoMouseClick::new(settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn unique_name(label: &str) -> String {
+        format!(
+            "autoMouseClick-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    #[test]
+    fn exiting_while_recording_keeps_the_last_confirmed_hotkey() {
+        let path = std::env::temp_dir().join(format!("{}.ini", unique_name("recording")));
+        let initial = Settings {
+            config: ClickConfig {
+                hotkey: Hotkey::F5,
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        };
+        initial.save_to(&path).unwrap();
+
+        let mut app = AutoMouseClick::new(Settings::load_from(&path));
+        let previous = app.config.hotkey;
+        assert_eq!(previous, Hotkey::F5);
+        // Selecting Custom replaces the form selection with the transient placeholder.
+        app.config.hotkey = Hotkey::RecordCustom;
+        app.hotkey_recorder.start(previous);
+        assert!(app.persist_to(&path).is_none());
+
+        drop(app);
+        let reloaded = Settings::load_from(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(reloaded.config.hotkey, Hotkey::F5);
+    }
+
+    #[test]
+    fn failed_saves_are_reported_and_retried_when_settings_change() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir();
+        let good_path = root.join(format!("{}.ini", unique_name("save-retry")));
+        let bad_path = root.join(unique_name("save-fail-dir"));
+        fs::create_dir_all(&bad_path).unwrap();
+
+        let initial = Settings {
+            config: ClickConfig {
+                interval: 500,
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        };
+        initial.save_to(&good_path).unwrap();
+        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
+
+        app.config.interval = 750;
+        let result = app.persist_to(&bad_path);
+        assert!(matches!(result, Some(Err(_))));
+        assert_eq!(app.last_saved.config.interval, 500);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Could not save settings")),
+            "save failure should be shown in the UI: {:?}",
+            app.notice
+        );
+
+        // Unchanged settings must not retry and spam the notice every frame.
+        app.notice = None;
+        assert!(app.persist_to(&bad_path).is_none());
+        assert!(app.notice.is_none());
+
+        // A later setting change retries; a successful save updates the baseline.
+        app.config.interval = 1000;
+        let result = app.persist_to(&good_path);
+        assert!(matches!(result, Some(Ok(()))));
+        assert_eq!(app.last_saved.config.interval, 1000);
+        assert!(app.notice.is_none());
+        assert_eq!(Settings::load_from(&good_path).config.interval, 1000);
+
+        let _ = fs::remove_file(&good_path);
+        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
+        let _ = fs::remove_dir_all(&bad_path);
+    }
 }

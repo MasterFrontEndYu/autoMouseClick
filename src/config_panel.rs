@@ -40,6 +40,7 @@ impl ConfigPanel {
         config: &mut ClickConfig,
         recorder: &mut HotkeyRecorder,
         running: bool,
+        notice: &mut Option<String>,
     ) -> bool {
         let theme = ui.theme();
         let mut start_clicked = false;
@@ -82,6 +83,7 @@ impl ConfigPanel {
             let target_field = config.target_field();
             let target_label_key = config.target_label_key();
             let custom_script = config.script_mode == ScriptMode::Custom;
+            let uses_timing = config.uses_timing();
             let script_modes: Vec<_> = SCRIPT_MODES
                 .into_iter()
                 .map(|mode| (mode, t!(mode.label_key())))
@@ -109,8 +111,9 @@ impl ConfigPanel {
                                     .no_steppers()
                                     .w(FIRST_COLUMN_WIDTH)
                                     .aria_label(t!("interval"))
-                                    // A script carries its own delay/repeat timing.
-                                    .disabled(custom_script);
+                                    // Custom scripts carry their own timing; holds and program
+                                    // launches do not repeat at all.
+                                    .disabled(!uses_timing);
                                 ui.select(&mut config.script_mode, &script_modes)
                                     .small()
                                     .w(SECOND_COLUMN_WIDTH);
@@ -156,6 +159,18 @@ impl ConfigPanel {
                                 .w_fill()
                                 .aria_label(t!(target_label_key));
                         }
+                        TargetField::HoldInfo => {
+                            ui.row()
+                                .w_fill()
+                                .h(theme.control_height_sm)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(t!("hold-until-stopped"))
+                                        .text_size(theme.font_size_sm)
+                                        .text_color(theme.muted_foreground)
+                                        .truncate();
+                                });
+                        }
                         TargetField::ProgramPath => {
                             file_picker(ui, &config.program_path, &PROGRAM_FILE)
                         }
@@ -179,8 +194,12 @@ impl ConfigPanel {
                                     .aria_label(t!("hotkey"))
                                     .disabled(recorder.is_recording())
                                     .changed();
-                                if hotkey_changed && config.hotkey == Hotkey::RecordCustom {
-                                    recorder.start_with_capture(hotkey_before, ui.waker());
+                                if hotkey_changed
+                                    && config.hotkey == Hotkey::RecordCustom
+                                    && let Err(error) =
+                                        recorder.start_with_capture(hotkey_before, ui.waker())
+                                {
+                                    *notice = Some(error);
                                 }
 
                                 let recording = recorder.is_recording();
@@ -228,7 +247,9 @@ impl ConfigPanel {
                 ui.row().gap(18).items_center().children(|ui| {
                     ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
                         .children(|ui| {
-                            ui.checkbox(&mut config.random_jitter, t!("random-jitter"));
+                            ui.checkbox(&mut config.random_jitter, t!("random-jitter"))
+                                // Jitter only affects repeated built-in actions.
+                                .disabled(!uses_timing);
                         });
                     ui.checkbox(&mut config.log, t!("log-actions"));
                 });

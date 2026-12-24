@@ -9,8 +9,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cpui::{Date, Time, Waker};
+use cpui::{Date, Time, Waker, t};
 
+use crate::clock::{LocalNow, local_now};
 use crate::config::{ClickConfig, ScriptMode};
 use crate::mouse_input::{self, MouseButton, WHEEL_DELTA};
 use crate::script::{Script, Step};
@@ -45,7 +46,7 @@ impl ClickTask {
         let script = if config.script_mode == ScriptMode::Custom {
             let path = config.script_file.trim();
             if path.is_empty() {
-                return Err("Choose a script file first.".to_owned());
+                return Err(t!("error-script-file-first").to_string());
             }
             Some(Script::load(path)?)
         } else {
@@ -73,17 +74,17 @@ impl ClickTask {
             | ScriptMode::ScrollUp
             | ScriptMode::ScrollDown => {
                 if self.interval.is_zero() {
-                    return Err("Interval must be greater than zero.".to_owned());
+                    return Err(t!("error-interval-positive").to_string());
                 }
                 if self.count == 0 {
-                    return Err("Click count must be greater than zero.".to_owned());
+                    return Err(t!("error-count-positive").to_string());
                 }
                 Ok(())
             }
             ScriptMode::LeftHold | ScriptMode::RightHold => Ok(()),
             ScriptMode::LaunchProgram => {
                 if self.program_path.trim().is_empty() {
-                    return Err("Choose a program to launch first.".to_owned());
+                    return Err(t!("error-program-first").to_string());
                 }
                 Ok(())
             }
@@ -91,7 +92,7 @@ impl ClickTask {
                 if self.script.is_some() {
                     Ok(())
                 } else {
-                    Err("The custom script has not been loaded.".to_owned())
+                    Err(t!("error-script-not-loaded").to_string())
                 }
             }
         }
@@ -177,7 +178,7 @@ impl Automation {
         delay: Duration,
     ) -> Result<(), String> {
         if self.job.is_some() {
-            return Err("A click job is already running.".to_owned());
+            return Err(t!("error-job-running").to_string());
         }
 
         let mut task = ClickTask::from_config(config)?;
@@ -187,7 +188,7 @@ impl Automation {
         let events = self
             .event_sender
             .as_ref()
-            .ok_or_else(|| "The click engine is unavailable.".to_owned())?
+            .ok_or_else(|| t!("error-engine-unavailable").to_string())?
             .clone();
         let worker_waker = waker.clone();
         let thread = thread::Builder::new()
@@ -198,7 +199,9 @@ impl Automation {
                 let _ = events.send(report);
                 worker_waker.wake();
             })
-            .map_err(|error| format!("Could not start the click thread: {error}"))?;
+            .map_err(|error| {
+                t!("error-start-click-thread", detail = error.to_string()).to_string()
+            })?;
 
         self.job = Some(Job {
             cancel: Some(cancel),
@@ -220,19 +223,48 @@ impl Automation {
     /// Collects a finished worker, if there is one, and joins its thread. Call this in
     /// `App::update`, which is where the worker's waker brings us.
     pub fn poll(&mut self) -> Option<JobReport> {
-        let events = self.events.as_ref()?;
-
-        let mut last = None;
-        while let Ok(report) = events.try_recv() {
-            if let Some(mut job) = self.job.take() {
-                drop(job.cancel.take());
-                if let Some(thread) = job.thread.take() {
-                    let _ = thread.join();
-                }
+        let mut reports = Vec::new();
+        if let Some(events) = self.events.as_ref() {
+            while let Ok(report) = events.try_recv() {
+                reports.push(report);
             }
-            last = Some(report);
         }
-        last
+
+        // A worker that panicked or otherwise exited without sending a report must not leave
+        // the app stuck in the "running" state. The normal report is sent before the thread
+        // finishes, so checking the channel again after seeing a finished thread avoids a race.
+        if reports.is_empty()
+            && self
+                .job
+                .as_ref()
+                .and_then(|job| job.thread.as_ref())
+                .is_some_and(JoinHandle::is_finished)
+        {
+            let late = self
+                .events
+                .as_ref()
+                .and_then(|events| events.try_recv().ok());
+            reports.push(
+                late.unwrap_or_else(|| {
+                    JobReport::failed(0, t!("error-worker-stopped").to_string())
+                }),
+            );
+        }
+
+        if reports.is_empty() {
+            return None;
+        }
+        self.finish_job();
+        reports.pop()
+    }
+
+    fn finish_job(&mut self) {
+        if let Some(mut job) = self.job.take() {
+            drop(job.cancel.take());
+            if let Some(thread) = job.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -248,9 +280,48 @@ impl Drop for Automation {
     }
 }
 
+/// The side effects of a job. Production uses [`SystemBackend`]; tests substitute a fake so
+/// cancellation and failure paths can be checked without injecting real input.
+trait Backend {
+    fn press(&self, button: MouseButton) -> Result<(), String>;
+    fn release(&self, button: MouseButton) -> Result<(), String>;
+    fn wheel(&self, delta: i32) -> Result<(), String>;
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String>;
+    fn launch_program(&self, path: &str) -> Result<(), String>;
+}
+
+struct SystemBackend;
+
+impl Backend for SystemBackend {
+    fn press(&self, button: MouseButton) -> Result<(), String> {
+        mouse_input::press(button)
+    }
+
+    fn release(&self, button: MouseButton) -> Result<(), String> {
+        mouse_input::release(button)
+    }
+
+    fn wheel(&self, delta: i32) -> Result<(), String> {
+        mouse_input::wheel(delta)
+    }
+
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+        mouse_input::move_to(x, y)
+    }
+
+    fn launch_program(&self, path: &str) -> Result<(), String> {
+        launch_program(path)
+    }
+}
+
 fn execute(task: ClickTask, cancel: &Receiver<()>) -> JobReport {
-    // A button start waits three seconds; a hotkey start has start_delay == zero.
-    if !wait_for(cancel, task.start_delay) {
+    execute_with(&SystemBackend, task, cancel)
+}
+
+fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -> JobReport {
+    // A button start waits three seconds; a hotkey start has start_delay == zero. Check for
+    // cancellation after every wait, including zero-length waits, before dispatching an action.
+    if !wait_for(cancel, task.start_delay) || is_cancelled(cancel) {
         return JobReport::cancelled(0);
     }
 
@@ -259,25 +330,43 @@ fn execute(task: ClickTask, cancel: &Receiver<()>) -> JobReport {
     let schedule_wait = local_now()
         .map(|now| remaining_until(task.schedule, now))
         .unwrap_or(Duration::ZERO);
-    if !wait_for(cancel, schedule_wait) {
+    if !wait_for(cancel, schedule_wait) || is_cancelled(cancel) {
+        return JobReport::cancelled(0);
+    }
+
+    if is_cancelled(cancel) {
         return JobReport::cancelled(0);
     }
 
     match task.mode {
-        ScriptMode::LeftClick => run_repeated(Repeat::Click(MouseButton::Left), &task, cancel),
-        ScriptMode::RightClick => run_repeated(Repeat::Click(MouseButton::Right), &task, cancel),
-        ScriptMode::ScrollUp => run_repeated(Repeat::Wheel(WHEEL_DELTA), &task, cancel),
-        ScriptMode::ScrollDown => run_repeated(Repeat::Wheel(-WHEEL_DELTA), &task, cancel),
-        ScriptMode::LeftHold => run_hold(MouseButton::Left, cancel),
-        ScriptMode::RightHold => run_hold(MouseButton::Right, cancel),
-        ScriptMode::LaunchProgram => match launch_program(task.program_path.trim()) {
-            Ok(()) => JobReport::finished(1),
-            Err(error) => JobReport::failed(0, error),
-        },
-        ScriptMode::Custom => match task.script.as_ref() {
-            Some(script) => run_script(script, cancel),
-            None => JobReport::failed(0, "The custom script has not been loaded."),
-        },
+        ScriptMode::LeftClick => {
+            run_repeated(backend, Repeat::Click(MouseButton::Left), &task, cancel)
+        }
+        ScriptMode::RightClick => {
+            run_repeated(backend, Repeat::Click(MouseButton::Right), &task, cancel)
+        }
+        ScriptMode::ScrollUp => run_repeated(backend, Repeat::Wheel(WHEEL_DELTA), &task, cancel),
+        ScriptMode::ScrollDown => run_repeated(backend, Repeat::Wheel(-WHEEL_DELTA), &task, cancel),
+        ScriptMode::LeftHold => run_hold(backend, MouseButton::Left, cancel),
+        ScriptMode::RightHold => run_hold(backend, MouseButton::Right, cancel),
+        ScriptMode::LaunchProgram => {
+            if is_cancelled(cancel) {
+                return JobReport::cancelled(0);
+            }
+            match backend.launch_program(task.program_path.trim()) {
+                Ok(()) => JobReport::finished(1),
+                Err(error) => JobReport::failed(0, error),
+            }
+        }
+        ScriptMode::Custom => {
+            if is_cancelled(cancel) {
+                return JobReport::cancelled(0);
+            }
+            match task.script.as_ref() {
+                Some(script) => run_script(backend, script, cancel),
+                None => JobReport::failed(0, t!("error-script-not-loaded").to_string()),
+            }
+        }
     }
 }
 
@@ -287,22 +376,40 @@ enum Repeat {
 }
 
 impl Repeat {
-    fn send(&self) -> Result<(), String> {
+    fn send(&self, backend: &dyn Backend, held: &mut HeldButtons<'_>) -> Result<(), String> {
         match self {
-            Self::Click(button) => mouse_input::click(*button),
-            Self::Wheel(delta) => mouse_input::wheel(*delta),
+            Self::Click(button) => held.click(*button),
+            Self::Wheel(delta) => backend.wheel(*delta),
         }
     }
 }
 
 /// Normal clicks and wheel ticks: inject one event, then wait a (possibly jittered) interval.
 /// A long press is not here: it holds until the user stops the job.
-fn run_repeated(action: Repeat, task: &ClickTask, cancel: &Receiver<()>) -> JobReport {
+fn run_repeated(
+    backend: &dyn Backend,
+    action: Repeat,
+    task: &ClickTask,
+    cancel: &Receiver<()>,
+) -> JobReport {
     let mut rng = Rng::new();
     let mut completed = 0;
+    let mut held = HeldButtons::new(backend);
 
     for index in 0..task.count {
-        if let Err(error) = action.send() {
+        if is_cancelled(cancel) {
+            return JobReport::cancelled(completed);
+        }
+        if let Err(error) = action.send(backend, &mut held) {
+            let error = match held.release_all().err() {
+                Some(release_error) => t!(
+                    "error-release-held-also",
+                    error = error,
+                    release_error = release_error
+                )
+                .to_string(),
+                None => error,
+            };
             return JobReport::failed(completed, error);
         }
         completed += 1;
@@ -310,28 +417,39 @@ fn run_repeated(action: Repeat, task: &ClickTask, cancel: &Receiver<()>) -> JobR
         // There is nothing left to wait for after the last click.
         if index + 1 < task.count {
             let delay = task.next_delay(&mut rng);
-            if !wait_for(cancel, delay) {
+            if !wait_for(cancel, delay) || is_cancelled(cancel) {
                 return JobReport::cancelled(completed);
             }
         }
     }
 
+    if let Err(error) = held.release_all() {
+        return JobReport::failed(completed, error);
+    }
     JobReport::finished(completed)
 }
 
 /// Press and hold until stopped, then always release. Like the original tool, a long press runs
 /// until Stop is pressed; the click count and interval do not apply to this mode.
-fn run_hold(button: MouseButton, cancel: &Receiver<()>) -> JobReport {
-    if let Err(error) = mouse_input::press(button) {
+fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -> JobReport {
+    if is_cancelled(cancel) {
+        return JobReport::cancelled(0);
+    }
+
+    let mut held = HeldButtons::new(backend);
+    if let Err(error) = held.press(button) {
         return JobReport::failed(0, error);
     }
 
     // The controller cancels by dropping the sender; no value is ever sent on this channel.
     let _ = cancel.recv();
 
-    match mouse_input::release(button) {
+    match held.release(button) {
         Ok(()) => JobReport::cancelled(0),
-        Err(error) => JobReport::failed(0, format!("Could not release the mouse button: {error}")),
+        Err(error) => {
+            let error = held.release_all().err().unwrap_or(error);
+            JobReport::failed(0, t!("error-release-button", detail = error).to_string())
+        }
     }
 }
 
@@ -339,10 +457,10 @@ fn run_hold(button: MouseButton, cancel: &Receiver<()>) -> JobReport {
 /// its `delay` and `repeat` commands, so the form's interval, count and jitter are not used.
 /// Cancellation is checked before every command and while waiting, which also covers loops
 /// made only of instant actions such as clicks and moves.
-fn run_script(script: &Script, cancel: &Receiver<()>) -> JobReport {
-    let mut held = HeldButtons::default();
+fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> JobReport {
+    let mut held = HeldButtons::new(backend);
     let mut completed = 0u32;
-    let outcome = run_steps(script.steps(), cancel, &mut held, &mut completed);
+    let outcome = run_steps(script.steps(), backend, cancel, &mut held, &mut completed);
 
     let unfinished = held.any();
     let release_error = held.release_all().err();
@@ -351,13 +469,10 @@ fn run_script(script: &Script, cancel: &Receiver<()>) -> JobReport {
             if let Some(error) = release_error {
                 JobReport::failed(
                     completed,
-                    format!("Could not release a held mouse button: {error}"),
+                    t!("error-release-held-button", detail = error).to_string(),
                 )
             } else if unfinished {
-                JobReport::failed(
-                    completed,
-                    "The script ended with a mouse button still held. Add the matching left_up or right_up.".to_owned(),
-                )
+                JobReport::failed(completed, t!("error-script-ends-held").to_string())
             } else {
                 JobReport::finished(completed)
             }
@@ -366,13 +481,16 @@ fn run_script(script: &Script, cancel: &Receiver<()>) -> JobReport {
             completed,
             cancelled: true,
             error: release_error
-                .map(|error| format!("Could not release a held mouse button after Stop: {error}")),
+                .map(|error| t!("error-release-held-after-stop", detail = error).to_string()),
         },
         Err(ScriptStop::Failed(error)) => {
             let error = match release_error {
-                Some(release_error) => format!(
-                    "{error} Also, a held mouse button could not be released: {release_error}"
-                ),
+                Some(release_error) => t!(
+                    "error-release-held-also",
+                    error = error,
+                    release_error = release_error
+                )
+                .to_string(),
                 None => error,
             };
             JobReport::failed(completed, error)
@@ -387,8 +505,9 @@ enum ScriptStop {
 
 fn run_steps(
     steps: &[Step],
+    backend: &dyn Backend,
     cancel: &Receiver<()>,
-    held: &mut HeldButtons,
+    held: &mut HeldButtons<'_>,
     completed: &mut u32,
 ) -> Result<(), ScriptStop> {
     for step in steps {
@@ -398,25 +517,33 @@ fn run_steps(
 
         match step {
             Step::Delay(duration) => {
-                if !wait_for(cancel, *duration) {
+                if !wait_for(cancel, *duration) || is_cancelled(cancel) {
                     return Err(ScriptStop::Cancelled);
                 }
             }
             Step::MoveTo { x, y } => {
-                mouse_input::move_to(*x, *y).map_err(ScriptStop::Failed)?;
+                backend.move_to(*x, *y).map_err(ScriptStop::Failed)?;
             }
             Step::Click(button) => {
-                // A click sends both down and up. It would silently release a button held by
-                // an earlier *_down command without updating that state, so reject the mix.
+                // A click presses and releases with state tracking. It would silently release a
+                // button held by an earlier *_down command without updating that state, so
+                // reject the mix.
                 if held.is_held(*button) {
-                    return Err(ScriptStop::Failed(format!(
-                        "{}_click cannot run while the {} button is held. Release it with {}_up first.",
-                        button_name(*button),
-                        button_name(*button),
-                        button_name(*button),
-                    )));
+                    let name = button_name(*button);
+                    let click = format!("{name}_click");
+                    let up = format!("{name}_up");
+                    let button = button_word(*button);
+                    return Err(ScriptStop::Failed(
+                        t!(
+                            "error-click-while-held",
+                            click = click,
+                            button = button,
+                            up = up
+                        )
+                        .to_string(),
+                    ));
                 }
-                mouse_input::click(*button).map_err(ScriptStop::Failed)?;
+                held.click(*button).map_err(ScriptStop::Failed)?;
             }
             Step::Press(button) => {
                 held.press(*button).map_err(ScriptStop::Failed)?;
@@ -426,19 +553,19 @@ fn run_steps(
             }
             Step::Scroll { up, notches } => {
                 let notches = i32::try_from(*notches)
-                    .map_err(|_| ScriptStop::Failed("Scroll amount is too large.".to_owned()))?;
+                    .map_err(|_| ScriptStop::Failed(t!("error-scroll-too-large").to_string()))?;
                 let delta = notches
                     .checked_mul(WHEEL_DELTA)
-                    .ok_or_else(|| ScriptStop::Failed("Scroll amount is too large.".to_owned()))?;
+                    .ok_or_else(|| ScriptStop::Failed(t!("error-scroll-too-large").to_string()))?;
                 let delta = if *up { delta } else { -delta };
-                mouse_input::wheel(delta).map_err(ScriptStop::Failed)?;
+                backend.wheel(delta).map_err(ScriptStop::Failed)?;
             }
             Step::Repeat { times, body } => {
                 for _ in 0..*times {
                     if is_cancelled(cancel) {
                         return Err(ScriptStop::Cancelled);
                     }
-                    run_steps(body, cancel, held, completed)?;
+                    run_steps(body, backend, cancel, held, completed)?;
                 }
                 // A repeat block is structure, not a unit of work; its body updates the count.
                 continue;
@@ -463,16 +590,33 @@ fn button_name(button: MouseButton) -> &'static str {
     }
 }
 
-/// Tracks buttons pressed by `*_down` so every exit path (normal end, cancellation or an input
-/// error) releases them. Methods only change a flag after the corresponding Windows call
-/// succeeds; `Drop` is the final safety net if the script thread unwinds.
-#[derive(Default)]
-struct HeldButtons {
+fn button_word(button: MouseButton) -> String {
+    match button {
+        MouseButton::Left => t!("button-left").to_string(),
+        MouseButton::Right => t!("button-right").to_string(),
+    }
+}
+
+/// Tracks buttons pressed by clicks or `*_down` so every exit path (normal end, cancellation or
+/// an input error) releases them. A click presses and then releases as two calls; if the release
+/// fails, the flag stays set and the cleanup paths retry the release.
+/// Methods only change a flag after the corresponding call succeeds; `Drop` is the final safety
+/// net if the worker thread unwinds.
+struct HeldButtons<'a> {
+    backend: &'a dyn Backend,
     left: bool,
     right: bool,
 }
 
-impl HeldButtons {
+impl<'a> HeldButtons<'a> {
+    fn new(backend: &'a dyn Backend) -> Self {
+        Self {
+            backend,
+            left: false,
+            right: false,
+        }
+    }
+
     fn is_held(&self, button: MouseButton) -> bool {
         match button {
             MouseButton::Left => self.left,
@@ -493,28 +637,30 @@ impl HeldButtons {
 
     fn press(&mut self, button: MouseButton) -> Result<(), String> {
         if self.is_held(button) {
-            return Err(format!(
-                "{}_down cannot run while the {} button is already held.",
-                button_name(button),
-                button_name(button)
-            ));
+            let down = format!("{}_down", button_name(button));
+            let button = button_word(button);
+            return Err(t!("error-press-already-held", down = down, button = button).to_string());
         }
-        mouse_input::press(button)?;
+        self.backend.press(button)?;
         self.set(button, true);
         Ok(())
     }
 
     fn release(&mut self, button: MouseButton) -> Result<(), String> {
         if !self.is_held(button) {
-            return Err(format!(
-                "{}_up has no matching {}_down.",
-                button_name(button),
-                button_name(button)
-            ));
+            let up = format!("{}_up", button_name(button));
+            let down = format!("{}_down", button_name(button));
+            return Err(t!("error-release-without-press", up = up, down = down).to_string());
         }
-        mouse_input::release(button)?;
+        self.backend.release(button)?;
         self.set(button, false);
         Ok(())
+    }
+
+    /// A complete click as separate press and release calls, tracked across partial failure.
+    fn click(&mut self, button: MouseButton) -> Result<(), String> {
+        self.press(button)?;
+        self.release(button)
     }
 
     /// Releases anything still held. Both buttons are attempted even when one call fails, so a
@@ -524,7 +670,7 @@ impl HeldButtons {
         let mut first_error = None;
         for button in [MouseButton::Left, MouseButton::Right] {
             if self.is_held(button) {
-                match mouse_input::release(button) {
+                match self.backend.release(button) {
                     Ok(()) => self.set(button, false),
                     Err(error) => {
                         if first_error.is_none() {
@@ -538,7 +684,7 @@ impl HeldButtons {
     }
 }
 
-impl Drop for HeldButtons {
+impl Drop for HeldButtons<'_> {
     fn drop(&mut self) {
         let _ = self.release_all();
     }
@@ -557,6 +703,9 @@ impl ClickTask {
 
 /// Waits until `duration` has elapsed. Returns `true` on timeout and `false` when cancelled.
 fn wait_for(cancel: &Receiver<()>, duration: Duration) -> bool {
+    if is_cancelled(cancel) {
+        return false;
+    }
     if duration.is_zero() {
         return true;
     }
@@ -619,40 +768,6 @@ impl Rng {
     }
 }
 
-/// The date/time fields of the local clock, in the same calendar as CPUI's `Date` / `Time`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalNow {
-    year: i32,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    millis: u16,
-}
-
-#[cfg(windows)]
-fn local_now() -> Option<LocalNow> {
-    use windows::Win32::System::SystemInformation::GetLocalTime;
-
-    // SAFETY: GetLocalTime writes a SYSTEMTIME and has no other preconditions.
-    let now = unsafe { GetLocalTime() };
-    Some(LocalNow {
-        year: i32::from(now.wYear),
-        month: now.wMonth as u8,
-        day: now.wDay as u8,
-        hour: now.wHour as u8,
-        minute: now.wMinute as u8,
-        second: now.wSecond as u8,
-        millis: now.wMilliseconds,
-    })
-}
-
-#[cfg(not(windows))]
-fn local_now() -> Option<LocalNow> {
-    None
-}
-
 /// How long from the local wall-clock `now` until the configured minute. A time already in the
 /// past (or a missing date/time) means "start now", matching the original tool's behaviour.
 fn remaining_until(schedule: Option<(Date, Time)>, now: LocalNow) -> Duration {
@@ -705,21 +820,107 @@ fn launch_program(path: &str) -> Result<(), String> {
     if code > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Windows could not launch \"{path}\" (ShellExecuteW returned {code})."
-        ))
+        Err(t!("error-launch-failed", path = path, code = code).to_string())
     }
 }
 
 #[cfg(not(windows))]
 fn launch_program(path: &str) -> Result<(), String> {
     let _ = path;
-    Err("Launching a program is currently implemented for Windows only.".to_owned())
+    Err(t!("error-launch-windows-only").to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    #[derive(Default)]
+    struct FakeBackend {
+        press_attempts: Cell<u32>,
+        release_attempts: Cell<u32>,
+        wheel_attempts: Cell<u32>,
+        move_attempts: Cell<u32>,
+        launch_attempts: Cell<u32>,
+        left_down: Cell<bool>,
+        right_down: Cell<bool>,
+        fail_press: Cell<bool>,
+        fail_releases_remaining: Cell<u32>,
+    }
+
+    impl FakeBackend {
+        fn button(&self, button: MouseButton) -> &Cell<bool> {
+            match button {
+                MouseButton::Left => &self.left_down,
+                MouseButton::Right => &self.right_down,
+            }
+        }
+
+        fn is_stuck(&self) -> bool {
+            self.left_down.get() || self.right_down.get()
+        }
+
+        fn total_actions(&self) -> u32 {
+            self.press_attempts.get()
+                + self.release_attempts.get()
+                + self.wheel_attempts.get()
+                + self.move_attempts.get()
+                + self.launch_attempts.get()
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn press(&self, button: MouseButton) -> Result<(), String> {
+            self.press_attempts.set(self.press_attempts.get() + 1);
+            if self.fail_press.get() {
+                return Err("fake press failure".to_owned());
+            }
+            self.button(button).set(true);
+            Ok(())
+        }
+
+        fn release(&self, button: MouseButton) -> Result<(), String> {
+            self.release_attempts.set(self.release_attempts.get() + 1);
+            let remaining = self.fail_releases_remaining.get();
+            if remaining > 0 {
+                self.fail_releases_remaining.set(remaining - 1);
+                return Err("fake release failure".to_owned());
+            }
+            self.button(button).set(false);
+            Ok(())
+        }
+
+        fn wheel(&self, _delta: i32) -> Result<(), String> {
+            self.wheel_attempts.set(self.wheel_attempts.get() + 1);
+            Ok(())
+        }
+
+        fn move_to(&self, _x: i32, _y: i32) -> Result<(), String> {
+            self.move_attempts.set(self.move_attempts.get() + 1);
+            Ok(())
+        }
+
+        fn launch_program(&self, _path: &str) -> Result<(), String> {
+            self.launch_attempts.set(self.launch_attempts.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn task(mode: ScriptMode) -> ClickTask {
+        ClickTask {
+            mode,
+            interval: Duration::from_millis(500),
+            count: 5,
+            random_jitter: false,
+            schedule: None,
+            program_path: "C:\\Windows\\notepad.exe".to_owned(),
+            script: Some(
+                Script::parse("move 10 20\nleft_click\nscroll_up 1\nleft_down\nleft_up").unwrap(),
+            ),
+            start_delay: Duration::ZERO,
+        }
+    }
 
     fn local_now_at(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> LocalNow {
         LocalNow {
@@ -814,6 +1015,7 @@ mod tests {
 
     #[test]
     fn normal_click_modes_need_a_positive_interval_and_count() {
+        let _language = crate::i18n::test_support::english();
         let config = ClickConfig::default();
         let mut task = ClickTask::from_config(&config).unwrap();
         assert!(task.validate().is_ok());
@@ -827,17 +1029,22 @@ mod tests {
 
     #[test]
     fn program_launch_requires_a_path() {
+        let _language = crate::i18n::test_support::english();
         let mut config = ClickConfig {
             script_mode: ScriptMode::LaunchProgram,
             ..ClickConfig::default()
         };
-        assert!(ClickTask::from_config(&config).is_err());
+        assert_eq!(
+            ClickTask::from_config(&config).unwrap_err(),
+            "Choose a program to launch first."
+        );
         config.program_path = "C:\\Windows\\notepad.exe".to_owned();
         assert!(ClickTask::from_config(&config).is_ok());
     }
 
     #[test]
     fn custom_scripts_need_a_path_and_a_parsed_script() {
+        let _language = crate::i18n::test_support::english();
         let mut config = ClickConfig {
             script_mode: ScriptMode::Custom,
             ..ClickConfig::default()
@@ -916,10 +1123,11 @@ mod tests {
         ))
         .unwrap();
         let (_sender, cancel) = mpsc::channel::<()>();
-        let mut held = HeldButtons::default();
+        let backend = FakeBackend::default();
+        let mut held = HeldButtons::new(&backend);
         let mut completed = 0;
 
-        let result = run_steps(script.steps(), &cancel, &mut held, &mut completed);
+        let result = run_steps(script.steps(), &backend, &cancel, &mut held, &mut completed);
 
         assert!(result.is_ok());
         assert_eq!(completed, 1 + 3 + 2 * 2);
@@ -931,9 +1139,10 @@ mod tests {
         let script = Script::parse("repeat 1000\n  delay 60000\n  delay 60000\nend").unwrap();
         let (sender, cancel) = mpsc::channel::<()>();
         let worker = thread::spawn(move || {
-            let mut held = HeldButtons::default();
+            let backend = FakeBackend::default();
+            let mut held = HeldButtons::new(&backend);
             let mut completed = 0;
-            let result = run_steps(script.steps(), &cancel, &mut held, &mut completed);
+            let result = run_steps(script.steps(), &backend, &cancel, &mut held, &mut completed);
             (matches!(result, Err(ScriptStop::Cancelled)), completed)
         });
 
@@ -953,5 +1162,98 @@ mod tests {
         assert!(!is_cancelled(&cancel));
         drop(sender);
         assert!(is_cancelled(&cancel));
+        assert!(!wait_for(&cancel, Duration::ZERO));
+    }
+
+    #[test]
+    fn cancellation_before_start_dispatches_no_action_in_any_mode() {
+        for mode in [
+            ScriptMode::LeftClick,
+            ScriptMode::RightClick,
+            ScriptMode::LeftHold,
+            ScriptMode::RightHold,
+            ScriptMode::ScrollUp,
+            ScriptMode::ScrollDown,
+            ScriptMode::LaunchProgram,
+            ScriptMode::Custom,
+        ] {
+            let (sender, cancel) = mpsc::channel::<()>();
+            drop(sender);
+            let backend = FakeBackend::default();
+
+            let report = execute_with(&backend, task(mode), &cancel);
+
+            assert!(report.cancelled, "{mode:?}");
+            assert_eq!(report.completed, 0, "{mode:?}");
+            assert_eq!(backend.total_actions(), 0, "{mode:?}");
+            assert!(!backend.is_stuck(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_click_release_is_retried_and_leaves_no_button_held() {
+        let _language = crate::i18n::test_support::english();
+        let (sender, cancel) = mpsc::channel::<()>();
+        let backend = FakeBackend {
+            fail_releases_remaining: Cell::new(1),
+            ..FakeBackend::default()
+        };
+        let mut task = task(ScriptMode::LeftClick);
+        task.count = 3;
+
+        let report = execute_with(&backend, task, &cancel);
+
+        assert!(report.error.is_some());
+        assert_eq!(report.completed, 0);
+        assert_eq!(backend.press_attempts.get(), 1);
+        assert_eq!(backend.release_attempts.get(), 2);
+        assert!(!backend.is_stuck());
+        drop(sender);
+    }
+
+    #[test]
+    fn a_script_click_with_a_failed_release_is_cleaned_up_and_reported() {
+        let _language = crate::i18n::test_support::english();
+        let backend = FakeBackend {
+            fail_releases_remaining: Cell::new(1),
+            ..FakeBackend::default()
+        };
+        let (_sender, cancel) = mpsc::channel::<()>();
+
+        let report = execute_with(&backend, task(ScriptMode::Custom), &cancel);
+
+        assert!(report.error.is_some());
+        assert!(!report.cancelled);
+        assert_eq!(backend.press_attempts.get(), 1);
+        assert_eq!(backend.release_attempts.get(), 2);
+        assert!(!backend.is_stuck());
+    }
+
+    #[test]
+    fn poll_recovers_when_a_worker_exits_without_reporting() {
+        let mut automation = Automation::new();
+        let thread = thread::spawn(|| {});
+        automation.job = Some(Job {
+            cancel: None,
+            thread: Some(thread),
+        });
+        while !automation
+            .job
+            .as_ref()
+            .unwrap()
+            .thread
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            thread::yield_now();
+        }
+
+        let report = automation
+            .poll()
+            .expect("poll should report the lost worker");
+        assert!(!automation.is_active());
+        assert_eq!(report.completed, 0);
+        assert!(report.error.is_some());
     }
 }

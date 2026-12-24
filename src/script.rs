@@ -9,6 +9,8 @@
 use std::fs;
 use std::time::Duration;
 
+use cpui::t;
+
 use crate::mouse_input::{MouseButton, WHEEL_DELTA};
 
 /// Refuse to load a script larger than this. A script is a short list of commands, not a data
@@ -64,20 +66,23 @@ impl Script {
             let command = parts[0];
             if command.eq_ignore_ascii_case("repeat") {
                 expect_arity(&parts, 2, line_number)?;
-                let times = parse_number::<u32>(parts[1], line_number, "repeat count")?;
+                let times = parse_number::<u32>(parts[1], line_number, "script-what-repeat-count")?;
                 if times == 0 {
-                    return Err(line_error(line_number, "repeat count must be at least 1"));
+                    return Err(line_error(
+                        line_number,
+                        t!("script-repeat-too-small").to_string(),
+                    ));
                 }
                 if times > MAX_REPEAT_TIMES {
                     return Err(line_error(
                         line_number,
-                        format!("repeat count must not exceed {MAX_REPEAT_TIMES}"),
+                        t!("script-repeat-too-large", max = MAX_REPEAT_TIMES).to_string(),
                     ));
                 }
                 if open_repeats.len() >= MAX_REPEAT_DEPTH {
                     return Err(line_error(
                         line_number,
-                        format!("repeat blocks are nested too deeply (maximum {MAX_REPEAT_DEPTH})"),
+                        t!("script-repeat-too-deep", depth = MAX_REPEAT_DEPTH).to_string(),
                     ));
                 }
                 open_repeats.push(Frame {
@@ -91,12 +96,15 @@ impl Script {
             if command.eq_ignore_ascii_case("end") {
                 expect_arity(&parts, 1, line_number)?;
                 let Some(frame) = open_repeats.pop() else {
-                    return Err(line_error(line_number, "end has no matching repeat"));
+                    return Err(line_error(
+                        line_number,
+                        t!("script-end-no-repeat").to_string(),
+                    ));
                 };
                 if frame.steps.is_empty() {
                     return Err(line_error(
                         frame.line,
-                        "repeat has an empty body; put at least one command before end",
+                        t!("script-repeat-empty").to_string(),
                     ));
                 }
                 add_step(
@@ -123,30 +131,49 @@ impl Script {
         }
 
         if let Some(frame) = open_repeats.last() {
-            return Err(line_error(frame.line, "repeat is missing its matching end"));
+            return Err(line_error(
+                frame.line,
+                t!("script-repeat-missing-end").to_string(),
+            ));
         }
         if root.is_empty() {
-            return Err("the script has no commands".to_owned());
+            return Err(t!("script-no-commands").to_string());
         }
         Ok(Self { steps: root })
     }
 
     /// Reads and parses a script file. The returned message is suitable for the UI toast.
     pub fn load(path: &str) -> Result<Self, String> {
-        let metadata = fs::metadata(path)
-            .map_err(|error| format!("Could not open script \"{path}\": {error}"))?;
+        let metadata = fs::metadata(path).map_err(|error| {
+            t!(
+                "script-open-failed",
+                path = path,
+                detail = error.to_string()
+            )
+            .to_string()
+        })?;
         if !metadata.is_file() {
-            return Err(format!("Script path \"{path}\" is not a file."));
+            return Err(t!("script-not-a-file", path = path).to_string());
         }
         if metadata.len() > MAX_SCRIPT_BYTES {
-            return Err(format!(
-                "Script \"{path}\" is too large ({} bytes; maximum {MAX_SCRIPT_BYTES}).",
-                metadata.len()
-            ));
+            return Err(t!(
+                "script-too-large",
+                path = path,
+                bytes = metadata.len(),
+                max = MAX_SCRIPT_BYTES
+            )
+            .to_string());
         }
-        let source = fs::read_to_string(path)
-            .map_err(|error| format!("Could not read script \"{path}\" as UTF-8 text: {error}"))?;
-        Self::parse(&source).map_err(|error| format!("Script \"{path}\": {error}"))
+        let source = fs::read_to_string(path).map_err(|error| {
+            t!(
+                "script-read-failed",
+                path = path,
+                detail = error.to_string()
+            )
+            .to_string()
+        })?;
+        Self::parse(&source)
+            .map_err(|error| t!("script-with-path", path = path, error = error).to_string())
     }
 
     pub fn steps(&self) -> &[Step] {
@@ -166,14 +193,14 @@ fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
     match command.as_str() {
         "delay" => {
             expect_arity(parts, 2, line_number)?;
-            let millis = parse_number::<u64>(parts[1], line_number, "delay")?;
+            let millis = parse_number::<u64>(parts[1], line_number, "script-what-delay")?;
             Ok(Step::Delay(Duration::from_millis(millis)))
         }
         "move" => {
             expect_arity(parts, 3, line_number)?;
             Ok(Step::MoveTo {
-                x: parse_number::<i32>(parts[1], line_number, "x")?,
-                y: parse_number::<i32>(parts[2], line_number, "y")?,
+                x: parse_number::<i32>(parts[1], line_number, "script-what-x")?,
+                y: parse_number::<i32>(parts[2], line_number, "script-what-y")?,
             })
         }
         "left_click" => {
@@ -202,17 +229,20 @@ fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
         }
         "scroll_up" | "scroll_down" => {
             expect_arity(parts, 2, line_number)?;
-            let notches = parse_number::<u32>(parts[1], line_number, "scroll amount")?;
+            let notches = parse_number::<u32>(parts[1], line_number, "script-what-scroll-amount")?;
             if notches == 0 {
                 return Err(line_error(
                     line_number,
-                    format!("{command} needs at least one wheel notch"),
+                    t!("script-scroll-needs-notch", command = command).to_string(),
                 ));
             }
             // The run loop multiplies notches by WHEEL_DELTA in an i32. Reject an amount that
             // could overflow it here, where the error can still point at the offending line.
             if notches > (i32::MAX / WHEEL_DELTA) as u32 {
-                return Err(line_error(line_number, "scroll amount is too large"));
+                return Err(line_error(
+                    line_number,
+                    t!("script-scroll-too-large").to_string(),
+                ));
             }
             Ok(Step::Scroll {
                 up: command == "scroll_up",
@@ -221,11 +251,7 @@ fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
         }
         _ => Err(line_error(
             line_number,
-            format!(
-                "unknown command \"{}\" (expected delay, move, left_click, right_click, \
-                 left_down, left_up, right_down, right_up, scroll_up, scroll_down, repeat or end)",
-                parts[0]
-            ),
+            t!("script-unknown-command", command = parts[0]).to_string(),
         )),
     }
 }
@@ -241,9 +267,7 @@ fn add_step(
     if *node_count > MAX_STEPS {
         return Err(line_error(
             line_number,
-            format!(
-                "script has too many commands (maximum {MAX_STEPS} commands and repeat blocks)"
-            ),
+            t!("script-too-many-steps", max = MAX_STEPS).to_string(),
         ));
     }
     if let Some(frame) = open_repeats.last_mut() {
@@ -262,26 +286,33 @@ fn expect_arity(parts: &[&str], expected: usize, line_number: usize) -> Result<(
     let wanted = expected - 1;
     Err(line_error(
         line_number,
-        format!(
-            "{} expects {wanted} argument{}, got {supplied}",
-            parts[0],
-            if wanted == 1 { "" } else { "s" }
-        ),
+        t!(
+            "script-expects-args",
+            command = parts[0],
+            wanted = wanted,
+            supplied = supplied
+        )
+        .to_string(),
     ))
 }
 
 fn parse_number<T: std::str::FromStr>(
     token: &str,
     line_number: usize,
-    what: &str,
+    what_key: &str,
 ) -> Result<T, String> {
-    token
-        .parse::<T>()
-        .map_err(|_| line_error(line_number, format!("invalid {what} \"{token}\"")))
+    token.parse::<T>().map_err(|_| {
+        let what = t!(what_key).to_string();
+        line_error(
+            line_number,
+            t!("script-invalid-number", what = what, token = token).to_string(),
+        )
+    })
 }
 
 fn line_error(line_number: usize, message: impl std::fmt::Display) -> String {
-    format!("line {line_number}: {message}")
+    let message = message.to_string();
+    t!("script-line-error", line = line_number, message = message).to_string()
 }
 
 #[cfg(test)]
@@ -346,6 +377,7 @@ mod tests {
 
     #[test]
     fn blank_and_comment_only_scripts_are_rejected() {
+        let _language = crate::i18n::test_support::english();
         assert_eq!(
             Script::parse(" \n# only a comment\n\r\n").unwrap_err(),
             "the script has no commands"
@@ -355,6 +387,7 @@ mod tests {
 
     #[test]
     fn errors_name_the_offending_line() {
+        let _language = crate::i18n::test_support::english();
         assert_eq!(
             Script::parse("left_click\njump 5").unwrap_err(),
             "line 2: unknown command \"jump\" (expected delay, move, left_click, right_click, \
@@ -384,6 +417,7 @@ mod tests {
 
     #[test]
     fn repeat_blocks_must_be_well_formed() {
+        let _language = crate::i18n::test_support::english();
         assert_eq!(
             Script::parse("repeat 2\nleft_click").unwrap_err(),
             "line 1: repeat is missing its matching end"
@@ -408,6 +442,7 @@ mod tests {
 
     #[test]
     fn nesting_depth_is_limited() {
+        let _language = crate::i18n::test_support::english();
         let mut source = String::new();
         for _ in 0..=MAX_REPEAT_DEPTH {
             source.push_str("repeat 1\n");
@@ -450,6 +485,7 @@ mod tests {
 
     #[test]
     fn load_reports_missing_files_in_readable_language() {
+        let _language = crate::i18n::test_support::english();
         let path = std::env::temp_dir().join("mouseclicktool-script-that-does-not-exist.msck");
         let error = Script::load(path.to_str().unwrap()).unwrap_err();
         assert!(error.starts_with("Could not open script"), "{error}");
@@ -457,6 +493,7 @@ mod tests {
 
     #[test]
     fn load_reads_utf8_files_and_prefixes_parse_errors_with_the_path() {
+        let _language = crate::i18n::test_support::english();
         let unique = format!(
             "mouseclicktool-script-test-{}-{}.msck",
             std::process::id(),

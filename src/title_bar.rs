@@ -43,7 +43,7 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme) {
                         .text_color(theme::ACCENT_FOREGROUND);
                 });
 
-                ui.text("MouseClickTool")
+                ui.text(t!("app-title"))
                     .text_size(13)
                     .font_semibold()
                     .text_color(theme.foreground);

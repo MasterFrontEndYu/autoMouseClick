@@ -16,9 +16,9 @@ use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use std::time::Duration;
 
-use cpui::{Input, Key, KeyCode, Waker};
+use cpui::{Input, Key, KeyCode, Waker, t};
 
-use crate::config::{Hotkey, KeyCombo};
+use crate::config::{Hotkey, KeyCombo, named_key_virtual_key};
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,19 +101,21 @@ impl HotkeyRecorder {
 
     /// Enters recording mode using the real OS key state as well as CPUI's keyboard input.
     /// Used by the window; [`Self::start`] is the input-only version for the unit tests.
-    pub fn start_with_capture(&mut self, previous: Hotkey, waker: Waker) {
+    /// Recording still works through CPUI's shortcuts when the OS poller cannot start; the
+    /// error is returned so the caller can report it.
+    pub fn start_with_capture(&mut self, previous: Hotkey, waker: Waker) -> Result<(), String> {
         self.start(previous);
 
         #[cfg(windows)]
         {
             let (sender, receiver) = mpsc::channel();
-            if let Ok(poller) = spawn_key_poller(sender, waker) {
-                self.raw_events = Some(receiver);
-                self.poller = Some(poller);
-            }
+            let poller = spawn_key_poller(sender, waker)?;
+            self.raw_events = Some(receiver);
+            self.poller = Some(poller);
         }
         #[cfg(not(windows))]
         let _ = waker;
+        Ok(())
     }
 
     fn stop_listener(&mut self) {
@@ -234,14 +236,16 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
         .spawn(move || {
             use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-            let down = |virtual_key: u16| {
+            let state = |virtual_key: u16| -> u16 {
                 // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
-                let state = unsafe { GetAsyncKeyState(i32::from(virtual_key)) } as u16;
-                state & 0x8000 != 0
+                unsafe { GetAsyncKeyState(i32::from(virtual_key)) as u16 }
             };
+            let down = |virtual_key: u16| state(virtual_key) & 0x8000 != 0;
 
             let keys = recordable_virtual_keys();
             // Keys already held when recording starts are not a new press; wait for a transition.
+            // The baseline call also consumes any "pressed since last call" bit from before
+            // recording started.
             let mut was_down = [false; 256];
             for &virtual_key in &keys {
                 was_down[usize::from(virtual_key)] = down(virtual_key);
@@ -249,9 +253,13 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
 
             while !thread_stop.load(Ordering::Acquire) {
                 for &virtual_key in &keys {
-                    let is_down = down(virtual_key);
+                    let key_state = state(virtual_key);
                     let index = usize::from(virtual_key);
-                    let newly_pressed = is_down && !was_down[index];
+                    let is_down = key_state & 0x8000 != 0;
+                    // The low bit is set when the key was pressed since the previous call, so
+                    // even a tap released between two polls is still reported.
+                    let pressed_since = key_state & 0x0001 != 0;
+                    let newly_pressed = pressed_since || (is_down && !was_down[index]);
                     was_down[index] = is_down;
                     if !newly_pressed {
                         continue;
@@ -269,12 +277,13 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
                         return;
                     }
                 }
-                // Async key state reflects whether a key is still held, so even a quick tap is
-                // seen at the first poll after it goes down. This thread only runs while recording.
+                // Polling only runs while the user is recording a combination.
                 thread::sleep(Duration::from_millis(5));
             }
         })
-        .map_err(|error| format!("Could not start the key recording thread: {error}"))?;
+        .map_err(|error| {
+            t!("error-start-recorder-thread", detail = error.to_string()).to_string()
+        })?;
 
     Ok(PollThread {
         stop,
@@ -285,7 +294,7 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
 fn virtual_key(key: KeyCode) -> Option<u16> {
     match key {
         KeyCode::Char(ch) => character_virtual_key(ch),
-        KeyCode::Named(key) => named_virtual_key(key),
+        KeyCode::Named(key) => named_key_virtual_key(key),
     }
 }
 
@@ -313,41 +322,6 @@ fn character_virtual_key(ch: char) -> Option<u16> {
     } else {
         None
     }
-}
-
-/// Named-key virtual-key codes. They match the constants Windows uses for `RegisterHotKey`.
-fn named_virtual_key(key: Key) -> Option<u16> {
-    Some(match key {
-        Key::Backspace => 0x08,
-        Key::Tab => 0x09,
-        Key::Enter => 0x0D,
-        Key::Space => 0x20,
-        Key::PageUp => 0x21,
-        Key::PageDown => 0x22,
-        Key::End => 0x23,
-        Key::Home => 0x24,
-        Key::Left => 0x25,
-        Key::Up => 0x26,
-        Key::Right => 0x27,
-        Key::Down => 0x28,
-        Key::Insert => 0x2D,
-        Key::Delete => 0x2E,
-        Key::F1 => 0x70,
-        Key::F2 => 0x71,
-        Key::F3 => 0x72,
-        Key::F4 => 0x73,
-        Key::F5 => 0x74,
-        Key::F6 => 0x75,
-        Key::F7 => 0x76,
-        Key::F8 => 0x77,
-        Key::F9 => 0x78,
-        Key::F10 => 0x79,
-        Key::F11 => 0x7A,
-        Key::F12 => 0x7B,
-        // Editing aliases, Escape (reserved for cancelling) and actions have no place in a
-        // global keyboard hotkey.
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
