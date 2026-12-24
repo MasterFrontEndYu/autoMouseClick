@@ -20,7 +20,7 @@ use std::collections::HashSet;
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -31,6 +31,10 @@ use crate::config::{Hotkey, KeyCombo, is_supported_hotkey_key, named_key_virtual
 
 /// How long stopping the capture thread may wait before the UI gives up and detaches it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long starting a capture thread may wait for the hook to report ready.
+#[cfg(windows)]
+const START_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,6 +82,10 @@ struct PollThread {
     /// swallowing keys, even if the capture thread cannot be joined and is left detached.
     #[cfg(windows)]
     capturing: Arc<AtomicBool>,
+    /// The installed hook handle, shared with the capture thread so a timed-out capture thread
+    /// can still be unhooked immediately from the UI thread.
+    #[cfg(windows)]
+    hook: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -113,8 +121,10 @@ impl PollThread {
             && !crate::threading::join_with_timeout(thread, STOP_TIMEOUT)
         {
             // Never block the UI forever on a capture thread that failed to shut down; it is
-            // detached and removes its hook whenever it finally exits.
+            // detached and the hook is removed here instead of waiting for that thread to exit.
             eprintln!("The key recorder did not stop within {STOP_TIMEOUT:?}; detaching it");
+            #[cfg(windows)]
+            unhook_installed(&self.hook);
         }
     }
 }
@@ -486,61 +496,143 @@ fn keys_down_at_start() -> HashSet<u16> {
         .collect()
 }
 
+/// Startup handoff from the capture thread to the UI thread. The shared fields let the UI
+/// cancel a startup that missed its deadline even if the thread has not reported its id yet.
 #[cfg(windows)]
-fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThread, String> {
-    let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
-    let running = Arc::new(AtomicBool::new(true));
-    let capturing = Arc::new(AtomicBool::new(true));
-    let capture_running = Arc::clone(&running);
-    let capture_capturing = Arc::clone(&capturing);
-    let thread = thread::Builder::new()
-        .name("auto-mouse-key-recording".to_owned())
-        .spawn(move || {
-            capture_keys(
-                sender,
-                waker,
-                ready_sender,
-                capture_running,
-                capture_capturing,
-            )
-        })
-        .map_err(|error| {
-            t!("error-start-recorder-thread", detail = error.to_string()).to_string()
-        })?;
+struct CaptureStart {
+    ready: Sender<Result<u32, String>>,
+    running: Arc<AtomicBool>,
+    capturing: Arc<AtomicBool>,
+    hook: Arc<AtomicUsize>,
+    thread_id: Arc<AtomicU32>,
+    canceled: Arc<AtomicBool>,
+}
 
-    match ready.recv() {
-        Ok(Ok(thread_id)) => Ok(PollThread {
-            thread_id,
-            running,
-            capturing,
-            thread: Some(thread),
-        }),
-        Ok(Err(error)) => {
-            let _ = thread.join();
-            Err(error)
-        }
-        Err(_) => {
-            let _ = thread.join();
-            Err(t!("error-recorder-thread-stopped").to_string())
+#[cfg(windows)]
+struct HookGuard {
+    slot: Arc<AtomicUsize>,
+}
+
+#[cfg(windows)]
+impl HookGuard {
+    fn new(slot: Arc<AtomicUsize>, hook: windows::Win32::UI::WindowsAndMessaging::HHOOK) -> Self {
+        slot.store(hook.0 as usize, Ordering::Release);
+        Self { slot }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        unhook_installed(&self.slot);
+    }
+}
+
+/// Removes the installed keyboard hook, taking ownership of the handle atomically so the capture
+/// thread and the UI thread cannot both unhook it. `UnhookWindowsHookEx` may be called from any
+/// thread, so a timed-out capture thread can still release its hook promptly.
+#[cfg(windows)]
+fn unhook_installed(slot: &AtomicUsize) {
+    use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+
+    let raw = slot.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        // SAFETY: the handle came from SetWindowsHookExW and the swap guarantees one unhook.
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
         }
     }
 }
 
 #[cfg(windows)]
-fn capture_keys(
-    sender: Sender<RawKeyEvent>,
-    waker: Waker,
-    ready: Sender<Result<u32, String>>,
-    running: Arc<AtomicBool>,
-    capturing: Arc<AtomicBool>,
-) {
+fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThread, String> {
+    let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
+    let running = Arc::new(AtomicBool::new(true));
+    let capturing = Arc::new(AtomicBool::new(true));
+    let hook = Arc::new(AtomicUsize::new(0));
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let canceled = Arc::new(AtomicBool::new(false));
+    let start = CaptureStart {
+        ready: ready_sender,
+        running: Arc::clone(&running),
+        capturing: Arc::clone(&capturing),
+        hook: Arc::clone(&hook),
+        thread_id: Arc::clone(&thread_id),
+        canceled: Arc::clone(&canceled),
+    };
+    let thread = thread::Builder::new()
+        .name("auto-mouse-key-recording".to_owned())
+        .spawn(move || capture_keys(sender, waker, start))
+        .map_err(|error| {
+            t!("error-start-recorder-thread", detail = error.to_string()).to_string()
+        })?;
+
+    match ready.recv_timeout(START_TIMEOUT) {
+        Ok(Ok(thread_id)) => Ok(PollThread {
+            thread_id,
+            running,
+            capturing,
+            hook,
+            thread: Some(thread),
+        }),
+        Ok(Err(error)) => {
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!("The key recorder did not exit after a failed start; detaching it");
+            }
+            Err(error)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!("The key recorder did not report ready; detaching it");
+            }
+            Err(t!("error-recorder-thread-stopped").to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // The hook may still be installed by a thread that missed the deadline. Stop it from
+            // recording, wake its queue if it has one, and unhook immediately instead of leaving
+            // a low-level hook behind if the thread is stuck.
+            canceled.store(true, Ordering::SeqCst);
+            drop(ready);
+            let thread_id = thread_id.load(Ordering::SeqCst);
+            if thread_id != 0 {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+                // SAFETY: the capture thread creates its message queue before publishing its id,
+                // and posting a plain stop message has no pointer preconditions.
+                let _ = unsafe {
+                    PostThreadMessageW(thread_id, RECORDER_STOP_MESSAGE, WPARAM(0), LPARAM(0))
+                };
+            }
+            capturing.store(false, Ordering::Release);
+            unhook_installed(&hook);
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!(
+                    "The key recorder did not become ready within {START_TIMEOUT:?}; detaching it"
+                );
+            }
+            Err(t!("error-recorder-start-timeout").to_string())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-        WH_KEYBOARD_LL,
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, WH_KEYBOARD_LL,
     };
+
+    let CaptureStart {
+        ready,
+        running,
+        capturing,
+        hook: hook_slot,
+        thread_id: started_thread_id,
+        canceled,
+    } = start;
 
     // Create the thread's message queue first so the hook can deliver callbacks immediately and
     // the UI can post the stop message as soon as the thread reports its id.
@@ -556,6 +648,14 @@ fn capture_keys(
         waker: waker.clone(),
         notify: true,
     };
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    started_thread_id.store(thread_id, Ordering::SeqCst);
+    if canceled.load(Ordering::SeqCst) {
+        // The UI gave up before the capture thread reached this point.
+        guard.notify = false;
+        return;
+    }
     // SAFETY: GetCurrentProcessId has no preconditions.
     let process_id = unsafe { GetCurrentProcessId() };
     HOOK_SINK.with(|sink| {
@@ -592,10 +692,14 @@ fn capture_keys(
             return;
         }
     };
+    let _hook_guard = HookGuard::new(hook_slot, hook);
 
-    // SAFETY: GetCurrentThreadId has no preconditions.
-    let thread_id = unsafe { GetCurrentThreadId() };
-    let _ = ready.send(Ok(thread_id));
+    if ready.send(Ok(thread_id)).is_err() {
+        // The UI gave up while the hook was being installed. Drop the guard to remove it.
+        HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
+        guard.notify = false;
+        return;
+    }
 
     loop {
         // SAFETY: `message` is a valid MSG and this thread owns the queue the hook posts to.
@@ -610,12 +714,8 @@ fn capture_keys(
     }
 
     HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
-    // SAFETY: unhooking from the thread that installed the hook.
-    unsafe {
-        let _ = UnhookWindowsHookEx(hook);
-    }
-    // The guard clears the running flag and, on an unexpected exit, wakes the UI so recording
-    // ends immediately and shows an error.
+    // Dropping the hook guard removes the hook. The running guard clears the running flag and,
+    // on an unexpected exit, wakes the UI so recording ends immediately and shows an error.
 }
 
 /// Whether `window` belongs to this process. A hook callback runs on the capture thread, but the
@@ -1053,14 +1153,18 @@ mod tests {
             .unwrap();
         assert!(recorder.is_recording());
         assert!(recorder.poller.is_some());
-        let capturing = Arc::clone(&recorder.poller.as_ref().unwrap().capturing);
+        let poller = recorder.poller.as_ref().unwrap();
+        let capturing = Arc::clone(&poller.capturing);
+        let hook = Arc::clone(&poller.hook);
         assert!(capturing.load(Ordering::Acquire));
+        assert_ne!(hook.load(Ordering::Acquire), 0);
 
         // Cancelling finishes the recording, disables the hook immediately and joins the thread.
         assert_eq!(recorder.cancel(), Some(Hotkey::F1));
         assert!(!recorder.is_recording());
         assert!(recorder.poller.is_none());
         assert!(!capturing.load(Ordering::Acquire));
+        assert_eq!(hook.load(Ordering::Acquire), 0);
     }
 
     #[cfg(windows)]
@@ -1100,6 +1204,7 @@ mod tests {
             thread_id: 0,
             running: Arc::new(AtomicBool::new(false)),
             capturing: Arc::new(AtomicBool::new(false)),
+            hook: Arc::new(AtomicUsize::new(0)),
             thread: Some(thread),
         });
 

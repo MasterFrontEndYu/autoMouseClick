@@ -9,6 +9,8 @@
 //! the same registration path. Passing `None` suspends it while the interface is recording.
 
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -20,6 +22,10 @@ use crate::config::KeyCombo;
 
 /// How long stopping an old listener may wait before the UI gives up and detaches it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long starting a new listener may wait for it to report ready before aborting it.
+#[cfg(windows)]
+const START_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct HotkeyService {
     requested: Option<KeyCombo>,
@@ -92,6 +98,12 @@ impl HotkeyService {
         if let Some(combo) = combo
             && self.is_stalled(combo)
         {
+            // Nothing is registered right now (for example after recording suspended the
+            // previous key). Restore that suspended key so a rejected selection does not leave
+            // the service without its working fallback.
+            if self.active.is_none() {
+                self.restore_fallback(self.suspended, combo);
+            }
             return Err(t!("error-hotkey-listener-stuck", combo = combo.to_string()).to_string());
         }
 
@@ -280,13 +292,27 @@ fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
     let (press_sender, presses) = mpsc::channel();
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
+    let started_thread_id = Arc::new(AtomicU32::new(0));
+    let listener_thread_id = Arc::clone(&started_thread_id);
+    let canceled = Arc::new(AtomicBool::new(false));
+    let listener_canceled = Arc::clone(&canceled);
 
     let thread = std::thread::Builder::new()
         .name("auto-mouse-hotkey".to_owned())
-        .spawn(move || listener(combo, waker, press_sender, ready_sender, listener_running))
+        .spawn(move || {
+            listener(
+                combo,
+                waker,
+                press_sender,
+                ready_sender,
+                listener_running,
+                listener_thread_id,
+                listener_canceled,
+            )
+        })
         .map_err(|error| t!("error-start-hotkey-thread", detail = error.to_string()).to_string())?;
 
-    match ready.recv() {
+    match ready.recv_timeout(START_TIMEOUT) {
         Ok(Ok(thread_id)) => Ok(Active {
             combo,
             thread_id,
@@ -295,12 +321,38 @@ fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
             presses,
         }),
         Ok(Err(error)) => {
-            let _ = thread.join();
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!("The hotkey listener did not exit after a failed start; detaching it");
+            }
             Err(error)
         }
-        Err(_) => {
-            let _ = thread.join();
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!("The hotkey listener did not report ready; detaching it");
+            }
             Err(t!("error-hotkey-thread-stopped").to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // The listener may still register its key after this point. Ask it to exit and wake
+            // its queue if it already has one, then never block the UI waiting for a stuck thread.
+            canceled.store(true, Ordering::SeqCst);
+            drop(ready);
+            let thread_id = started_thread_id.load(Ordering::SeqCst);
+            if thread_id != 0 {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+                // SAFETY: the listener creates its message queue before publishing its thread id,
+                // and posting a plain stop message has no pointer preconditions.
+                let _ =
+                    unsafe { PostThreadMessageW(thread_id, STOP_MESSAGE, WPARAM(0), LPARAM(0)) };
+            }
+            if !crate::threading::join_with_timeout(thread, START_TIMEOUT) {
+                eprintln!(
+                    "The hotkey listener did not become ready within {START_TIMEOUT:?}; detaching it"
+                );
+            }
+            Err(t!("error-hotkey-start-timeout").to_string())
         }
     }
 }
@@ -312,6 +364,8 @@ fn listener(
     press_sender: Sender<()>,
     ready: Sender<Result<u32, String>>,
     running: Arc<AtomicBool>,
+    started_thread_id: Arc<AtomicU32>,
+    canceled: Arc<AtomicBool>,
 ) {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -348,6 +402,13 @@ fn listener(
         notify: true,
         registered: false,
     };
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    started_thread_id.store(thread_id, Ordering::SeqCst);
+    if canceled.load(Ordering::SeqCst) {
+        guard.notify = false;
+        return;
+    }
     let registered =
         unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
@@ -362,9 +423,11 @@ fn listener(
     }
     guard.registered = true;
 
-    // SAFETY: GetCurrentThreadId has no preconditions.
-    let thread_id = unsafe { GetCurrentThreadId() };
-    let _ = ready.send(Ok(thread_id));
+    if ready.send(Ok(thread_id)).is_err() {
+        // The caller gave up waiting for this listener. Drop the guard to unregister the key.
+        guard.notify = false;
+        return;
+    }
 
     loop {
         // SAFETY: `message` is a valid MSG and this thread owns its message queue.
@@ -608,6 +671,37 @@ mod tests {
                 let _ = UnregisterHotKey(None, HOTKEY_ID);
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stalled_recording_combination_restores_the_suspended_key() {
+        let _language = crate::i18n::test_support::english();
+        let previous = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            virtual_key: 0x84, // F21
+        };
+        let stalled = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            virtual_key: 0x85, // F22
+        };
+        let mut service = HotkeyService::new(Waker::new(|| {}));
+        assert!(service.rebind(Some(previous)).is_ok());
+        assert!(service.rebind(None).is_ok());
+        assert_eq!(service.suspended, Some(previous));
+        service.stalled.push(StalledListener {
+            combo: stalled,
+            running: Arc::new(AtomicBool::new(true)),
+        });
+
+        assert!(service.rebind(Some(stalled)).is_err());
+        assert_eq!(service.active_combo(), Some(previous));
+        assert!(service.suspended.is_none());
+        assert!(service.is_stalled(stalled));
     }
 
     #[cfg(windows)]
