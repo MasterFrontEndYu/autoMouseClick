@@ -3,6 +3,7 @@ mod clicker;
 mod config;
 mod config_panel;
 mod hotkey;
+mod hotkey_record;
 mod i18n;
 mod mouse_input;
 mod theme;
@@ -16,6 +17,7 @@ use crate::clicker::Automation;
 use crate::config::{ClickConfig, Hotkey};
 use crate::config_panel::ConfigPanel;
 use crate::hotkey::HotkeyService;
+use crate::hotkey_record::HotkeyRecorder;
 
 /// The content area: the smallest size that fits the shared control grid and the widest label
 /// in either language. It stays fixed when the interface language changes.
@@ -44,6 +46,7 @@ struct MouseClickTool {
     automation: Automation,
     hotkeys: Option<HotkeyService>,
     hotkey_requested: Option<Hotkey>,
+    hotkey_recorder: HotkeyRecorder,
     notice: Option<String>,
 }
 
@@ -74,7 +77,9 @@ impl MouseClickTool {
         let service = self
             .hotkeys
             .get_or_insert_with(|| HotkeyService::new(waker.clone()));
-        if let Err(error) = service.rebind(desired) {
+        // RecordCustom resolves to None, which suspends global hotkeys until a combination has
+        // been captured or Escape restores the previous choice.
+        if let Err(error) = service.rebind(desired.key_combo()) {
             self.notice = Some(error);
             waker.wake();
         }
@@ -148,8 +153,12 @@ impl App for MouseClickTool {
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
-                        start_clicked =
-                            ConfigPanel::show(ui, &mut self.config, self.automation.is_active());
+                        start_clicked = ConfigPanel::show(
+                            ui,
+                            &mut self.config,
+                            &mut self.hotkey_recorder,
+                            self.automation.is_active(),
+                        );
                     });
                 });
             });
@@ -186,9 +195,9 @@ impl App for MouseClickTool {
         let presses = self
             .hotkeys
             .as_ref()
-            .map(HotkeyService::take_presses)
-            .unwrap_or_default();
-        for _ in presses {
+            .map(HotkeyService::take_press_count)
+            .unwrap_or(0);
+        for _ in 0..presses {
             self.toggle(waker.clone(), Duration::ZERO);
         }
     }

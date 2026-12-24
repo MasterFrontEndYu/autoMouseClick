@@ -1,7 +1,8 @@
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
-use crate::config::{ClickConfig, HOTKEYS, SCRIPT_MODES, TargetField};
+use crate::config::{ClickConfig, HOTKEYS, Hotkey, SCRIPT_MODES, TargetField};
+use crate::hotkey_record::{HotkeyRecorder, RecordEvent, RecorderHint};
 
 /// Horizontal gap between controls in a row.
 const COLUMN_GAP: f32 = 8.0;
@@ -34,9 +35,25 @@ pub struct ConfigPanel;
 
 impl ConfigPanel {
     /// Draws the form and returns whether its Start/Stop button was clicked this frame.
-    pub fn show(ui: &mut Ui<'_>, config: &mut ClickConfig, running: bool) -> bool {
+    pub fn show(
+        ui: &mut Ui<'_>,
+        config: &mut ClickConfig,
+        recorder: &mut HotkeyRecorder,
+        running: bool,
+    ) -> bool {
         let theme = ui.theme();
         let mut start_clicked = false;
+
+        // Finish a recording before drawing, so the select and Start button show the captured
+        // combination (or the restored previous choice) in this same frame. Recording starts
+        // later in the frame when the user picks Custom, so that click itself is not captured.
+        if recorder.is_recording() {
+            match recorder.handle_input(ui.input()) {
+                RecordEvent::Cancelled(previous) => config.hotkey = previous,
+                RecordEvent::Recorded(combo) => config.hotkey = Hotkey::Custom(combo),
+                _ => {}
+            }
+        }
 
         // Consume file-dialog results on the frame the system dialog closes.
         if let Some(path) = ui
@@ -68,6 +85,14 @@ impl ConfigPanel {
                 .into_iter()
                 .map(|mode| (mode, t!(mode.label_key())))
                 .collect();
+            let mut hotkey_options: Vec<(Hotkey, String)> = HOTKEYS
+                .into_iter()
+                .map(|hotkey| (hotkey, hotkey.label().to_owned()))
+                .collect();
+            if let Hotkey::Custom(combo) = config.hotkey {
+                hotkey_options.push((config.hotkey, combo.to_string()));
+            }
+            hotkey_options.push((Hotkey::RecordCustom, t!("hotkey-custom").to_string()));
 
             ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
                 .children(|ui| {
@@ -143,11 +168,22 @@ impl ConfigPanel {
                             .gap(COLUMN_GAP)
                             .items_center()
                             .children(|ui| {
-                                ui.select(&mut config.hotkey, HOTKEYS)
+                                let hotkey_before = config.hotkey;
+                                let hotkey_changed = ui
+                                    .select(&mut config.hotkey, &hotkey_options)
                                     .small()
                                     .w(FIRST_COLUMN_WIDTH)
-                                    .aria_label(t!("hotkey"));
-                                let label = if running {
+                                    .aria_label(t!("hotkey"))
+                                    .disabled(recorder.is_recording())
+                                    .changed();
+                                if hotkey_changed && config.hotkey == Hotkey::RecordCustom {
+                                    recorder.start_with_capture(hotkey_before, ui.waker());
+                                }
+
+                                let recording = recorder.is_recording();
+                                let label = if recording {
+                                    t!("hotkey-recording-button").to_string()
+                                } else if running {
                                     config.stop_button_label()
                                 } else {
                                     config.start_button_label()
@@ -158,18 +194,34 @@ impl ConfigPanel {
                                     .small()
                                     .icon(IconName::Play)
                                     .w(SECOND_COLUMN_WIDTH)
+                                    .disabled(recording)
                                     .clicked();
                             });
                     });
                 });
 
-            ui.row().gap(18).items_center().children(|ui| {
-                ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
+            if recorder.is_recording() {
+                let (hint_key, hint_color) = match recorder.hint() {
+                    RecorderHint::NeedsModifier => ("hotkey-needs-modifier", theme.warning),
+                    RecorderHint::UnsupportedKey => ("hotkey-unsupported", theme.danger),
+                    RecorderHint::None => ("hotkey-recording", theme.muted_foreground),
+                };
+                ui.container(Style::row().w_fill().items_center())
                     .children(|ui| {
-                        ui.checkbox(&mut config.random_jitter, t!("random-jitter"));
+                        ui.text(t!(hint_key))
+                            .text_size(theme.font_size_sm)
+                            .text_color(hint_color)
+                            .truncate();
                     });
-                ui.checkbox(&mut config.log, t!("log-actions"));
-            });
+            } else {
+                ui.row().gap(18).items_center().children(|ui| {
+                    ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
+                        .children(|ui| {
+                            ui.checkbox(&mut config.random_jitter, t!("random-jitter"));
+                        });
+                    ui.checkbox(&mut config.log, t!("log-actions"));
+                });
+            }
         });
         start_clicked
     }

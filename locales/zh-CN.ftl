@@ -10,6 +10,11 @@ random-jitter = 随机扰动
 log-actions = 记录日志
 start = 开始 ({ $hotkey })
 stop = 停止 ({ $hotkey })
+hotkey-custom = 自定义
+hotkey-recording-button = 请按组合键
+hotkey-recording = 按 Ctrl/Alt/Shift + 主键（Esc 取消）
+hotkey-needs-modifier = 需包含 Ctrl/Alt/Shift（Esc 取消）
+hotkey-unsupported = 不支持该按键，请换一个组合
 
 mode-left-click = 左键
 mode-right-click = 右键

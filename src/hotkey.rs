@@ -4,6 +4,9 @@
 //! CPUI's event loop owns the UI thread, so the hotkey lives on a small listener thread that
 //! polls its queue and wakes the app through a [`Waker`]. A new selection stops the old listener
 //! (which unregisters its key) before a new one is created.
+//!
+//! The service accepts any [`KeyCombo`], so presets and user-recorded combinations go through
+//! the same registration path. Passing `None` suspends it while the interface is recording.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,12 +19,12 @@ use std::time::Duration;
 
 use cpui::Waker;
 
-use crate::config::Hotkey;
+use crate::config::KeyCombo;
 
 pub struct HotkeyService {
-    requested: Option<Hotkey>,
-    presses: Receiver<Hotkey>,
-    press_sender: Sender<Hotkey>,
+    requested: Option<KeyCombo>,
+    presses: Receiver<()>,
+    press_sender: Sender<()>,
     active: Option<Active>,
     waker: Waker,
 }
@@ -43,32 +46,38 @@ impl HotkeyService {
         }
     }
 
-    /// Makes `hotkey` the one that triggers Start/Stop. Rebinding is synchronous so an error can
-    /// be shown immediately, and so the previous key is unregistered before the new one is tried.
-    pub fn rebind(&mut self, hotkey: Hotkey) -> Result<(), String> {
-        if self.requested == Some(hotkey) && self.active.is_some() {
+    /// Makes `combo` the active global hotkey, or suspends global hotkeys when it is `None`.
+    /// Rebinding is synchronous so an error can be shown immediately, and so the previous key is
+    /// unregistered before the new one is tried.
+    pub fn rebind(&mut self, combo: Option<KeyCombo>) -> Result<(), String> {
+        if self.requested == combo && (combo.is_none() || self.active.is_some()) {
             return Ok(());
         }
 
         self.stop_active();
-        self.requested = Some(hotkey);
+        self.requested = combo;
+
+        let Some(combo) = combo else {
+            return Ok(());
+        };
 
         #[cfg(windows)]
         {
-            let active = spawn_listener(hotkey, self.waker.clone(), self.press_sender.clone())?;
+            let active = spawn_listener(combo, self.waker.clone(), self.press_sender.clone())?;
             self.active = Some(active);
             Ok(())
         }
 
         #[cfg(not(windows))]
         {
+            let _ = combo;
             Err("Global hotkeys are currently implemented for Windows only.".to_owned())
         }
     }
 
-    /// Returns every press received since the previous call. Called from the UI thread.
-    pub fn take_presses(&self) -> Vec<Hotkey> {
-        self.presses.try_iter().collect()
+    /// Returns how many hotkey presses arrived since the previous call. Called from the UI thread.
+    pub fn take_press_count(&self) -> usize {
+        self.presses.try_iter().count()
     }
 
     fn stop_active(&mut self) {
@@ -92,9 +101,9 @@ const HOTKEY_ID: i32 = 0x233;
 
 #[cfg(windows)]
 fn spawn_listener(
-    hotkey: Hotkey,
+    combo: KeyCombo,
     waker: Waker,
-    press_sender: Sender<Hotkey>,
+    press_sender: Sender<()>,
 ) -> Result<Active, String> {
     let (ready_sender, ready) = mpsc::channel::<Result<(), String>>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -102,7 +111,7 @@ fn spawn_listener(
 
     let thread = thread::Builder::new()
         .name("auto-mouse-hotkey".to_owned())
-        .spawn(move || listener(hotkey, waker, press_sender, thread_stop, ready_sender))
+        .spawn(move || listener(combo, waker, press_sender, thread_stop, ready_sender))
         .map_err(|error| format!("Could not start the hotkey thread: {error}"))?;
 
     match ready.recv() {
@@ -123,31 +132,36 @@ fn spawn_listener(
 
 #[cfg(windows)]
 fn listener(
-    hotkey: Hotkey,
+    combo: KeyCombo,
     waker: Waker,
-    press_sender: Sender<Hotkey>,
+    press_sender: Sender<()>,
     stop: Arc<AtomicBool>,
     ready: Sender<Result<(), String>>,
 ) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+        UnregisterHotKey,
     };
     use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
-    // No modifier: F1–F12, Home and End are themselves global keys while the app runs.
-    // MOD_NOREPEAT prevents one held key from toggling repeatedly.
-    let registered = unsafe {
-        RegisterHotKey(
-            None,
-            HOTKEY_ID,
-            MOD_NOREPEAT,
-            u32::from(virtual_key(hotkey).0),
-        )
-    };
+    // MOD_NOREPEAT prevents one held key or held combination from toggling repeatedly.
+    let mut modifiers = MOD_NOREPEAT;
+    if combo.ctrl {
+        modifiers |= MOD_CONTROL;
+    }
+    if combo.alt {
+        modifiers |= MOD_ALT;
+    }
+    if combo.shift {
+        modifiers |= MOD_SHIFT;
+    }
+    let modifiers: HOT_KEY_MODIFIERS = modifiers;
+
+    let registered =
+        unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
         let _ = ready.send(Err(format!(
-            "Hotkey {} could not be registered (it may already be used by another app): {error}",
-            hotkey.label()
+            "Hotkey {combo} could not be registered (it may already be used by another app): {error}"
         )));
         return;
     }
@@ -165,7 +179,7 @@ fn listener(
             }
             handled = true;
             if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
-                let _ = press_sender.send(hotkey);
+                let _ = press_sender.send(());
                 waker.wake();
             }
         }
@@ -179,30 +193,5 @@ fn listener(
     // Unregister from the same thread that registered, before the thread ends.
     unsafe {
         let _ = UnregisterHotKey(None, HOTKEY_ID);
-    }
-}
-
-#[cfg(windows)]
-fn virtual_key(hotkey: Hotkey) -> windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_END, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11,
-        VK_F12, VK_HOME,
-    };
-
-    match hotkey {
-        Hotkey::F1 => VK_F1,
-        Hotkey::F2 => VK_F2,
-        Hotkey::F3 => VK_F3,
-        Hotkey::F4 => VK_F4,
-        Hotkey::F5 => VK_F5,
-        Hotkey::F6 => VK_F6,
-        Hotkey::F7 => VK_F7,
-        Hotkey::F8 => VK_F8,
-        Hotkey::F9 => VK_F9,
-        Hotkey::F10 => VK_F10,
-        Hotkey::F11 => VK_F11,
-        Hotkey::F12 => VK_F12,
-        Hotkey::Home => VK_HOME,
-        Hotkey::End => VK_END,
     }
 }

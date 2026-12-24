@@ -10,6 +10,11 @@ random-jitter = Random jitter
 log-actions = Log actions
 start = Start ({ $hotkey })
 stop = Stop ({ $hotkey })
+hotkey-custom = Custom
+hotkey-recording-button = Press keys…
+hotkey-recording = Press Ctrl/Alt/Shift + a key (Esc cancels)
+hotkey-needs-modifier = Must include Ctrl/Alt/Shift (Esc cancels)
+hotkey-unsupported = Key not supported; try another combination
 
 mode-left-click = Left click
 mode-right-click = Right click

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use cpui::{Date, Time, t};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,70 @@ pub enum TargetField {
     ScriptFile,
 }
 
+/// A keyboard combination that can be given to Windows' `RegisterHotKey`.
+///
+/// `virtual_key` is the Windows virtual-key code, so the value is independent of how the
+/// combination is shown in the current interface language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub virtual_key: u16,
+}
+
+impl fmt::Display for KeyCombo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ctrl {
+            f.write_str("Ctrl+")?;
+        }
+        if self.alt {
+            f.write_str("Alt+")?;
+        }
+        if self.shift {
+            f.write_str("Shift+")?;
+        }
+        f.write_str(&key_name(self.virtual_key))
+    }
+}
+
+/// Human-readable name for the virtual keys the recorder and the preset hotkeys can produce.
+fn key_name(virtual_key: u16) -> String {
+    match virtual_key {
+        0x08 => "Backspace".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x21 => "PageUp".to_owned(),
+        0x22 => "PageDown".to_owned(),
+        0x23 => "End".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x28 => "Down".to_owned(),
+        0x2D => "Insert".to_owned(),
+        0x2E => "Delete".to_owned(),
+        // Main-row letters and digits use the character's ASCII code as their virtual key.
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(u32::from(virtual_key))
+            .map_or_else(|| format!("VK_{virtual_key:02X}"), |key| key.to_string()),
+        0x70..=0x7B => format!("F{}", virtual_key - 0x6F),
+        // Punctuation keys (US layout names; Windows keys remain layout independent).
+        0xBA => ";".to_owned(),
+        0xBB => "=".to_owned(),
+        0xBC => ",".to_owned(),
+        0xBD => "-".to_owned(),
+        0xBE => ".".to_owned(),
+        0xBF => "/".to_owned(),
+        0xC0 => "`".to_owned(),
+        0xDB => "[".to_owned(),
+        0xDC => "\\".to_owned(),
+        0xDD => "]".to_owned(),
+        0xDE => "'".to_owned(),
+        other => format!("VK_{other:02X}"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hotkey {
     F1,
@@ -62,9 +128,16 @@ pub enum Hotkey {
     F12,
     Home,
     End,
+    /// A combination recorded by the user, for example Ctrl+Alt+K.
+    Custom(KeyCombo),
+    /// Sentinel shown only while the select is in its recording state. It is never registered;
+    /// a successful recording turns it into [`Hotkey::Custom`] and cancelling restores the
+    /// previous choice.
+    RecordCustom,
 }
 
 impl Hotkey {
+    /// Label of the fixed preset keys. Custom combinations are labelled by their [`KeyCombo`].
     pub const fn label(self) -> &'static str {
         match self {
             Self::F1 => "F1",
@@ -81,25 +154,65 @@ impl Hotkey {
             Self::F12 => "F12",
             Self::Home => "Home",
             Self::End => "End",
+            Self::Custom(_) | Self::RecordCustom => "Custom",
+        }
+    }
+
+    /// The key sent to `RegisterHotKey`, or `None` while a recording is in progress.
+    pub const fn key_combo(self) -> Option<KeyCombo> {
+        let virtual_key = match self {
+            Self::F1 => 0x70,
+            Self::F2 => 0x71,
+            Self::F3 => 0x72,
+            Self::F4 => 0x73,
+            Self::F5 => 0x74,
+            Self::F6 => 0x75,
+            Self::F7 => 0x76,
+            Self::F8 => 0x77,
+            Self::F9 => 0x78,
+            Self::F10 => 0x79,
+            Self::F11 => 0x7A,
+            Self::F12 => 0x7B,
+            Self::Home => 0x24,
+            Self::End => 0x23,
+            Self::Custom(combo) => return Some(combo),
+            Self::RecordCustom => return None,
+        };
+        Some(KeyCombo {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            virtual_key,
+        })
+    }
+
+    /// The text used in the Start/Stop button. For a recorded combination this is the
+    /// combination itself, e.g. `Ctrl+Alt+K`.
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Custom(combo) => combo.to_string(),
+            Self::RecordCustom => t!("hotkey-custom").to_string(),
+            preset => preset.label().to_owned(),
         }
     }
 }
 
-pub const HOTKEYS: &[(Hotkey, &str)] = &[
-    (Hotkey::F1, "F1"),
-    (Hotkey::F2, "F2"),
-    (Hotkey::F3, "F3"),
-    (Hotkey::F4, "F4"),
-    (Hotkey::F5, "F5"),
-    (Hotkey::F6, "F6"),
-    (Hotkey::F7, "F7"),
-    (Hotkey::F8, "F8"),
-    (Hotkey::F9, "F9"),
-    (Hotkey::F10, "F10"),
-    (Hotkey::F11, "F11"),
-    (Hotkey::F12, "F12"),
-    (Hotkey::Home, "Home"),
-    (Hotkey::End, "End"),
+/// The fixed hotkey choices, in the order shown before the dynamic custom choices.
+pub const HOTKEYS: [Hotkey; 14] = [
+    Hotkey::F1,
+    Hotkey::F2,
+    Hotkey::F3,
+    Hotkey::F4,
+    Hotkey::F5,
+    Hotkey::F6,
+    Hotkey::F7,
+    Hotkey::F8,
+    Hotkey::F9,
+    Hotkey::F10,
+    Hotkey::F11,
+    Hotkey::F12,
+    Hotkey::Home,
+    Hotkey::End,
 ];
 
 /// The values shown in the configuration panel.
@@ -135,11 +248,11 @@ impl ClickConfig {
     }
 
     pub fn start_button_label(&self) -> String {
-        t!("start", hotkey = self.hotkey.label()).to_string()
+        t!("start", hotkey = self.hotkey.display_label()).to_string()
     }
 
     pub fn stop_button_label(&self) -> String {
-        t!("stop", hotkey = self.hotkey.label()).to_string()
+        t!("stop", hotkey = self.hotkey.display_label()).to_string()
     }
 }
 
@@ -201,6 +314,22 @@ mod tests {
         assert!(cpui::i18n::set_language("en-US"));
         assert_eq!(config.start_button_label(), "Start (F2)");
         assert_eq!(config.stop_button_label(), "Stop (F2)");
+
+        let combo = KeyCombo {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            virtual_key: 0x4B,
+        };
+        config.hotkey = Hotkey::Custom(combo);
+        assert_eq!(config.start_button_label(), "Start (Ctrl+Alt+K)");
+        assert_eq!(config.stop_button_label(), "Stop (Ctrl+Alt+K)");
+        assert_eq!(t!("hotkey-custom").to_string(), "Custom");
+
+        assert!(cpui::i18n::set_language("zh-CN"));
+        assert_eq!(config.start_button_label(), "开始 (Ctrl+Alt+K)");
+        assert_eq!(config.stop_button_label(), "停止 (Ctrl+Alt+K)");
+        assert_eq!(t!("hotkey-custom").to_string(), "自定义");
     }
 
     #[test]
