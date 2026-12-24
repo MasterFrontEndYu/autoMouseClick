@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
@@ -40,7 +42,9 @@ impl ConfigPanel {
         config: &mut ClickConfig,
         recorder: &mut HotkeyRecorder,
         running: bool,
-        notice: &mut Option<String>,
+        hotkey_unavailable: bool,
+        save_retrying: bool,
+        notices: &mut VecDeque<String>,
     ) -> bool {
         let theme = ui.theme();
         let mut start_clicked = false;
@@ -209,16 +213,16 @@ impl ConfigPanel {
                                         recorder.start_with_capture(hotkey_before, ui.waker())
                                 {
                                     config.hotkey = hotkey_before;
-                                    *notice = Some(error);
+                                    notices.push_back(error);
                                 }
 
                                 let recording = recorder.is_recording();
                                 let label = if recording {
                                     t!("hotkey-recording-button").to_string()
                                 } else if running {
-                                    config.stop_button_label()
+                                    config.stop_button_label_when(!hotkey_unavailable)
                                 } else {
-                                    config.start_button_label()
+                                    config.start_button_label_when(!hotkey_unavailable)
                                 };
                                 start_clicked = ui
                                     .button(label)
@@ -245,6 +249,14 @@ impl ConfigPanel {
                             .text_color(hint_color)
                             .truncate();
                     });
+            } else if hotkey_unavailable {
+                status_message(
+                    ui,
+                    t!("hotkey-unavailable", hotkey = config.hotkey.display_label()),
+                    theme.warning,
+                );
+            } else if save_retrying {
+                status_message(ui, t!("save-retrying"), theme.warning);
             } else if custom_script {
                 ui.container(Style::row().w_fill().items_center())
                     .children(|ui| {
@@ -267,6 +279,19 @@ impl ConfigPanel {
         });
         start_clicked
     }
+}
+
+/// One compact status line below the form. Long messages are clipped to keep the fixed window
+/// height; the full error is also shown in a toast when it first occurs.
+fn status_message(ui: &mut Ui<'_>, message: impl std::fmt::Display, color: cpui::Color) {
+    let theme = ui.theme();
+    ui.container(Style::row().w_fill().items_center())
+        .children(|ui| {
+            ui.text(message)
+                .text_size(theme.font_size_sm)
+                .text_color(color)
+                .truncate();
+        });
 }
 
 /// A row with a plain-text label in the shared fixed-width label column and its controls

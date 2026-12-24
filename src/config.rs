@@ -395,12 +395,21 @@ impl ClickConfig {
             && self.log == other.log
     }
 
-    pub fn start_button_label(&self) -> String {
-        t!("start", hotkey = self.hotkey.display_label()).to_string()
+    /// The Start button omits the hotkey suffix while that hotkey is not actually registered.
+    pub fn start_button_label_when(&self, hotkey_available: bool) -> String {
+        if hotkey_available {
+            t!("start", hotkey = self.hotkey.display_label()).to_string()
+        } else {
+            t!("start-without-hotkey").to_string()
+        }
     }
 
-    pub fn stop_button_label(&self) -> String {
-        t!("stop", hotkey = self.hotkey.display_label()).to_string()
+    pub fn stop_button_label_when(&self, hotkey_available: bool) -> String {
+        if hotkey_available {
+            t!("stop", hotkey = self.hotkey.display_label()).to_string()
+        } else {
+            t!("stop-without-hotkey").to_string()
+        }
     }
 
     /// Defaults for a fresh launch. The trigger starts at the program's startup time, so a
@@ -507,10 +516,12 @@ impl Settings {
         let text = self.to_text();
         let temporary = path.with_extension("ini.tmp");
         fs::write(&temporary, text)?;
-        if fs::rename(&temporary, path).is_err() {
-            // Rename can fail on some filesystems when the destination exists.
-            fs::write(path, self.to_text())?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            // Never replace a good settings file with a non-atomic copy. Keep its previous
+            // contents intact, remove this attempt's temporary file and report the failure so
+            // the caller can retry.
             let _ = fs::remove_file(&temporary);
+            return Err(error);
         }
         Ok(())
     }
@@ -725,15 +736,19 @@ mod tests {
         let _language = crate::i18n::test_support::set("zh-CN");
 
         let mut config = ClickConfig::default();
-        assert_eq!(config.start_button_label(), "开始 (F1)");
+        assert_eq!(config.start_button_label_when(true), "开始 (F1)");
+        assert_eq!(config.start_button_label_when(false), "开始");
 
         config.hotkey = Hotkey::F2;
-        assert_eq!(config.start_button_label(), "开始 (F2)");
-        assert_eq!(config.stop_button_label(), "停止 (F2)");
+        assert_eq!(config.start_button_label_when(true), "开始 (F2)");
+        assert_eq!(config.stop_button_label_when(true), "停止 (F2)");
+        assert_eq!(config.stop_button_label_when(false), "停止");
 
         assert!(cpui::i18n::set_language("en-US"));
-        assert_eq!(config.start_button_label(), "Start (F2)");
-        assert_eq!(config.stop_button_label(), "Stop (F2)");
+        assert_eq!(config.start_button_label_when(true), "Start (F2)");
+        assert_eq!(config.stop_button_label_when(true), "Stop (F2)");
+        assert_eq!(config.start_button_label_when(false), "Start");
+        assert_eq!(config.stop_button_label_when(false), "Stop");
 
         let combo = KeyCombo {
             ctrl: true,
@@ -742,13 +757,13 @@ mod tests {
             virtual_key: 0x4B,
         };
         config.hotkey = Hotkey::Custom(combo);
-        assert_eq!(config.start_button_label(), "Start (Ctrl+Alt+K)");
-        assert_eq!(config.stop_button_label(), "Stop (Ctrl+Alt+K)");
+        assert_eq!(config.start_button_label_when(true), "Start (Ctrl+Alt+K)");
+        assert_eq!(config.stop_button_label_when(true), "Stop (Ctrl+Alt+K)");
         assert_eq!(t!("hotkey-custom").to_string(), "Custom");
 
         assert!(cpui::i18n::set_language("zh-CN"));
-        assert_eq!(config.start_button_label(), "开始 (Ctrl+Alt+K)");
-        assert_eq!(config.stop_button_label(), "停止 (Ctrl+Alt+K)");
+        assert_eq!(config.start_button_label_when(true), "开始 (Ctrl+Alt+K)");
+        assert_eq!(config.stop_button_label_when(true), "停止 (Ctrl+Alt+K)");
         assert_eq!(t!("hotkey-custom").to_string(), "自定义");
     }
 

@@ -43,6 +43,9 @@ impl ClickTask {
     /// Snapshots the form. For Custom scripts this also loads and validates the chosen file, so
     /// changing the form or the file afterwards cannot affect the job that is about to run.
     pub fn from_config(config: &ClickConfig) -> Result<Self, String> {
+        if config.trigger_date.is_none() || config.trigger_time.is_none() {
+            return Err(t!("error-schedule-incomplete").to_string());
+        }
         let script = if config.script_mode == ScriptMode::Custom {
             let path = config.script_file.trim();
             if path.is_empty() {
@@ -89,11 +92,11 @@ impl ClickTask {
                 Ok(())
             }
             ScriptMode::Custom => {
-                if self.script.is_some() {
-                    Ok(())
-                } else {
-                    Err(t!("error-script-not-loaded").to_string())
-                }
+                let script = self
+                    .script
+                    .as_ref()
+                    .ok_or_else(|| t!("error-script-not-loaded").to_string())?;
+                script.validate_button_state()
             }
         }
     }
@@ -795,7 +798,8 @@ fn wait_for_schedule_with(
 }
 
 /// How long from the local wall-clock `now` until the configured minute. A time already in the
-/// past (or a missing date/time) means "start now", matching the original tool's behaviour.
+/// past means "start now". Production tasks are validated to carry both date and time; `None`
+/// remains an immediately-due value for low-level scheduling tests.
 fn remaining_until(schedule: Option<(Date, Time)>, now: LocalNow) -> Duration {
     let Some((date, time)) = schedule else {
         return Duration::ZERO;
@@ -1130,6 +1134,30 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_schedule_is_rejected_instead_of_starting_immediately() {
+        let _language = crate::i18n::test_support::english();
+        let mut config = ClickConfig {
+            trigger_date: Some(Date::new(2099, 1, 1).unwrap()),
+            trigger_time: Some(Time::new(9, 30).unwrap()),
+            ..ClickConfig::default()
+        };
+        assert!(ClickTask::from_config(&config).is_ok());
+
+        config.trigger_time = None;
+        assert_eq!(
+            ClickTask::from_config(&config).unwrap_err(),
+            "Choose both the trigger date and time."
+        );
+
+        config.trigger_date = None;
+        config.trigger_time = Some(Time::new(9, 30).unwrap());
+        assert_eq!(
+            ClickTask::from_config(&config).unwrap_err(),
+            "Choose both the trigger date and time."
+        );
+    }
+
+    #[test]
     fn program_launch_requires_a_path() {
         let _language = crate::i18n::test_support::english();
         let mut config = ClickConfig {
@@ -1176,6 +1204,10 @@ mod tests {
         assert!(task.validate().is_err());
         task.script = Some(Script::parse("left_click").unwrap());
         assert!(task.validate().is_ok());
+
+        // A script with invalid button state must fail task validation before the worker starts.
+        task.script = Some(Script::parse("left_down\nleft_click").unwrap());
+        assert!(task.validate().is_err());
     }
 
     #[test]

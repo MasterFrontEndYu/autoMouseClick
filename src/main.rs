@@ -13,8 +13,9 @@ mod script;
 mod theme;
 mod title_bar;
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, Options, Style, TextScale, Ui, Waker, t};
 
@@ -44,6 +45,9 @@ const CARD_HEIGHT: f32 = CONTENT_HEIGHT + WINDOW_TOP_BORDER + WINDOW_SIDE_BORDER
 const WINDOW_WIDTH: f32 = CARD_WIDTH + 2.0 * SHADOW_PADDING;
 const WINDOW_HEIGHT: f32 = CARD_HEIGHT + 2.0 * SHADOW_PADDING;
 
+/// Delay before retrying a failed settings save without waiting for another edit.
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 struct AutoMouseClick {
     config: ClickConfig,
     calendar_armed: bool,
@@ -54,11 +58,18 @@ struct AutoMouseClick {
     /// Start/Stop key keeps working.
     hotkey_working: Option<Hotkey>,
     hotkey_recorder: HotkeyRecorder,
-    notice: Option<String>,
+    /// Whether the selected hotkey is currently not registered. The form shows this persistently
+    /// instead of continuing to advertise the key on the Start/Stop button.
+    hotkey_unavailable: bool,
+    notices: VecDeque<String>,
     last_saved: Settings,
-    /// The last settings whose save was attempted. On failure this prevents retrying every
-    /// frame and spamming the notice; changing any setting allows a new attempt.
+    /// The last settings whose save was attempted. While an attempt is waiting for its retry
+    /// deadline this prevents retrying every frame; changing a setting allows an immediate try.
     last_save_attempt: Option<Settings>,
+    /// The latest save failure. It stays visible until a save succeeds or the user returns to
+    /// the already-persisted settings.
+    save_error: Option<String>,
+    save_retry_at: Option<Instant>,
 }
 
 impl AutoMouseClick {
@@ -72,10 +83,17 @@ impl AutoMouseClick {
             hotkey_requested: None,
             hotkey_working: None,
             hotkey_recorder: HotkeyRecorder::default(),
-            notice: None,
+            hotkey_unavailable: false,
+            notices: VecDeque::new(),
             last_saved: settings,
             last_save_attempt: None,
+            save_error: None,
+            save_retry_at: None,
         }
+    }
+
+    fn notify(&mut self, message: impl Into<String>) {
+        self.notices.push_back(message.into());
     }
 
     /// The button and the hotkey are the same switch: an idle app starts a job and an active
@@ -92,7 +110,7 @@ impl AutoMouseClick {
         self.hotkey_requested = None;
 
         if let Err(error) = self.automation.start(&self.config, waker.clone(), delay) {
-            self.notice = Some(error);
+            self.notify(error);
             waker.wake();
         }
     }
@@ -111,24 +129,32 @@ impl AutoMouseClick {
         // been captured or Escape restores the previous choice.
         match service.rebind(desired.key_combo()) {
             Ok(()) => {
+                let recovered = self.hotkey_unavailable;
+                self.hotkey_unavailable = false;
                 self.hotkey_requested = Some(desired);
                 if desired != Hotkey::RecordCustom {
                     self.hotkey_working = Some(desired);
                 }
+                if recovered {
+                    waker.wake();
+                }
             }
             Err(error) => {
-                self.notice = Some(error);
+                // The service may have restored the previously registered key. Only report the
+                // selected hotkey as unavailable when nothing is actually registered now.
+                self.hotkey_unavailable = !service.has_active();
+                self.notices.push_back(error);
                 if let Some(previous) = self.hotkey_working {
                     if previous == desired {
                         // The rollback key failed too; stop retrying every frame.
                         self.hotkey_requested = Some(desired);
                     } else {
                         self.config.hotkey = previous;
-                        self.hotkey_requested = if service.has_active() {
-                            Some(previous)
-                        } else {
-                            None
-                        };
+                        // The rollback was already attempted on this failure. Mark it as
+                        // tried even when nothing is registered now, so the next frame does
+                        // not immediately retry and report a second error. Clicking Start or
+                        // changing the hotkey clears/updates this and retries.
+                        self.hotkey_requested = Some(previous);
                     }
                 } else {
                     // No previously working key to fall back to. Keep the selection visible, but
@@ -152,35 +178,72 @@ impl AutoMouseClick {
             // Returning to the saved settings clears any failed attempt, so changing back to the
             // same unsaved value later is allowed to try again.
             self.last_save_attempt = None;
+            self.save_error = None;
+            self.save_retry_at = None;
             return None;
         }
         if self
             .last_save_attempt
             .as_ref()
             .is_some_and(|attempt| attempt.same_persisted(&settings))
+            && self
+                .save_retry_at
+                .is_none_or(|retry_at| Instant::now() < retry_at)
         {
             return None;
         }
         self.last_save_attempt = Some(settings.clone());
+        self.save_retry_at = None;
         match settings.save_to(path) {
             Ok(()) => {
                 self.last_saved = settings;
                 self.last_save_attempt = None;
+                self.save_error = None;
                 Some(Ok(()))
             }
             Err(error) => {
                 let message = t!("error-save-settings", detail = error.to_string()).to_string();
-                eprintln!("{message}");
-                self.notice = Some(message.clone());
+                let is_new_error = self.save_error.as_deref() != Some(message.as_str());
+                self.save_error = Some(message.clone());
+                self.save_retry_at = Some(Instant::now() + SAVE_RETRY_DELAY);
+                if is_new_error {
+                    eprintln!("{message}");
+                    self.notify(message.clone());
+                }
                 Some(Err(message))
             }
         }
     }
 
-    /// Returns whether a save was attempted and failed, so `update` can wake the UI for its toast.
-    fn persist(&mut self) -> bool {
+    /// Saves changed settings. A failed attempt is retried after a delay even when the user makes
+    /// no further edits. Only the first occurrence of a save error becomes a toast; the form
+    /// keeps a persistent warning until the settings are safely on disk or reverted.
+    fn persist(&mut self, waker: &Waker) {
+        let had_error = self.save_error.is_some();
         let path = Settings::file_path();
-        matches!(self.persist_to(&path), Some(Err(_)))
+        match self.persist_to(&path) {
+            Some(Err(_)) => {
+                // Redraw the persistent warning; later automatic retries are already driven by
+                // the scheduled waker.
+                waker.wake();
+                self.schedule_save_retry(waker);
+            }
+            _ if had_error && self.save_error.is_none() => waker.wake(),
+            _ => {}
+        }
+    }
+
+    fn schedule_save_retry(&self, waker: &Waker) {
+        let waker = waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("auto-mouse-save-retry".to_owned())
+            .spawn(move || {
+                std::thread::sleep(SAVE_RETRY_DELAY);
+                waker.wake();
+            });
+        if let Err(error) = spawned {
+            eprintln!("Could not schedule a settings retry: {error}");
+        }
     }
 }
 
@@ -256,7 +319,9 @@ impl App for AutoMouseClick {
                             &mut self.config,
                             &mut self.hotkey_recorder,
                             self.automation.is_active(),
-                            &mut self.notice,
+                            self.hotkey_unavailable,
+                            self.save_error.is_some(),
+                            &mut self.notices,
                         );
                     });
                 });
@@ -268,9 +333,9 @@ impl App for AutoMouseClick {
             self.toggle(waker.clone(), clicker::BUTTON_START_DELAY);
         }
         self.sync_hotkey(waker.clone());
-        self.persist();
+        self.persist(&waker);
 
-        if let Some(notice) = self.notice.take() {
+        while let Some(notice) = self.notices.pop_front() {
             eprintln!("{notice}");
             ui.toast(notice).danger();
         }
@@ -288,7 +353,7 @@ impl App for AutoMouseClick {
         if let Some(report) = self.automation.poll()
             && let Some(error) = report.error
         {
-            self.notice = Some(error);
+            self.notify(error);
             waker.wake();
         }
 
@@ -300,9 +365,7 @@ impl App for AutoMouseClick {
         for _ in 0..presses {
             self.toggle(waker.clone(), Duration::ZERO);
         }
-        if self.persist() {
-            waker.wake();
-        }
+        self.persist(&waker);
     }
 }
 
@@ -391,28 +454,38 @@ mod tests {
         let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
 
         app.config.interval = 750;
+        app.notify("Earlier error");
         let result = app.persist_to(&bad_path);
         assert!(matches!(result, Some(Err(_))));
         assert_eq!(app.last_saved.config.interval, 500);
-        assert!(
-            app.notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("Could not save settings")),
-            "save failure should be shown in the UI: {:?}",
-            app.notice
+        assert_eq!(app.notices.len(), 2);
+        assert_eq!(
+            app.notices.front().map(String::as_str),
+            Some("Earlier error")
         );
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("Could not save settings")),
+            "save failure should be shown in the UI: {:?}",
+            app.notices
+        );
+        assert!(app.save_error.is_some());
+        assert!(app.save_retry_at.is_some());
 
-        // Unchanged settings must not retry and spam the notice every frame.
-        app.notice = None;
+        // Unchanged settings must wait for the retry deadline instead of retrying every frame.
+        app.notices.clear();
         assert!(app.persist_to(&bad_path).is_none());
-        assert!(app.notice.is_none());
+        assert!(app.notices.is_empty());
 
         // A later setting change retries; a successful save updates the baseline.
         app.config.interval = 1000;
         let result = app.persist_to(&good_path);
         assert!(matches!(result, Some(Ok(()))));
         assert_eq!(app.last_saved.config.interval, 1000);
-        assert!(app.notice.is_none());
+        assert!(app.notices.is_empty());
+        assert!(app.save_error.is_none());
+        assert!(app.save_retry_at.is_none());
         assert_eq!(Settings::load_from(&good_path).config.interval, 1000);
 
         let _ = fs::remove_file(&good_path);
@@ -443,7 +516,7 @@ mod tests {
         app.config.trigger_time = Some(cpui::Time::new(1, 2).unwrap());
         assert!(app.persist_to(&bad_path).is_none());
         assert!(app.last_save_attempt.is_none());
-        assert!(app.notice.is_none());
+        assert!(app.notices.is_empty());
 
         // Settings loaded without a language compare equal after adopting the active language,
         // so a fresh launch does not write just to persist the fallback.
@@ -452,7 +525,7 @@ mod tests {
             language: None,
         });
         assert!(fresh.persist_to(&bad_path).is_none());
-        assert!(fresh.notice.is_none());
+        assert!(fresh.notices.is_empty());
 
         let _ = fs::remove_file(&good_path);
         let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
@@ -479,21 +552,60 @@ mod tests {
 
         app.config.interval = 750;
         assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert!(app.notice.is_some());
+        assert!(!app.notices.is_empty());
 
         // Reverting to the saved value does not save and clears the failed-attempt marker.
-        app.notice = None;
+        app.notices.clear();
         app.config.interval = 500;
         assert!(app.persist_to(&bad_path).is_none());
         assert!(app.last_save_attempt.is_none());
-        assert!(app.notice.is_none());
+        assert!(app.save_error.is_none());
+        assert!(app.save_retry_at.is_none());
+        assert!(app.notices.is_empty());
 
         // Changing back to the same value that failed before now tries again.
         app.config.interval = 750;
         assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert!(app.notice.is_some());
+        assert!(!app.notices.is_empty());
 
         let _ = fs::remove_file(&good_path);
+        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
+        let _ = fs::remove_dir_all(&bad_path);
+    }
+
+    #[test]
+    fn a_failed_save_retries_after_the_backoff_without_another_edit() {
+        let _language = crate::i18n::test_support::english();
+        let root = std::env::temp_dir();
+        let bad_path = root.join(unique_name("save-auto-retry-dir"));
+        fs::create_dir_all(&bad_path).unwrap();
+
+        let mut app = AutoMouseClick::new(Settings {
+            config: ClickConfig {
+                interval: 500,
+                ..ClickConfig::default()
+            },
+            language: Some("en-US".to_owned()),
+        });
+        app.config.interval = 750;
+
+        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
+        assert_eq!(app.notices.len(), 1);
+        assert!(app.save_retry_at.is_some());
+
+        // Before the deadline the unchanged value is not retried.
+        app.notices.clear();
+        assert!(app.persist_to(&bad_path).is_none());
+        assert!(app.notices.is_empty());
+
+        // Once due, the same unchanged value is attempted again without user input. Repeating
+        // the same error updates the persistent warning without queueing another toast.
+        app.save_retry_at = Some(Instant::now());
+        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
+        assert!(app.notices.is_empty());
+        assert!(app.save_error.is_some());
+        assert!(app.save_retry_at.is_some_and(|at| at > Instant::now()));
+
         let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
         let _ = fs::remove_dir_all(&bad_path);
     }

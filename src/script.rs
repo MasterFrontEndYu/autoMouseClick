@@ -179,6 +179,128 @@ impl Script {
     pub fn steps(&self) -> &[Step] {
         &self.steps
     }
+
+    /// Checks button down/up state through every command, including all repeated iterations, so
+    /// a state error is reported before any input is injected. Only four held-button states are
+    /// possible; once a repeat revisits one, all later iterations follow the same safe cycle.
+    pub fn validate_button_state(&self) -> Result<(), String> {
+        let mut state = HeldState::default();
+        validate_steps(&self.steps, &mut state)?;
+        if state.any() {
+            Err(t!("error-script-ends-held").to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HeldState(u8);
+
+impl HeldState {
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+
+    const fn bit(button: MouseButton) -> u8 {
+        match button {
+            MouseButton::Left => Self::LEFT,
+            MouseButton::Right => Self::RIGHT,
+        }
+    }
+
+    const fn is_held(self, button: MouseButton) -> bool {
+        self.0 & Self::bit(button) != 0
+    }
+
+    fn set(&mut self, button: MouseButton, held: bool) {
+        if held {
+            self.0 |= Self::bit(button);
+        } else {
+            self.0 &= !Self::bit(button);
+        }
+    }
+
+    const fn any(self) -> bool {
+        self.0 != 0
+    }
+}
+
+fn validate_steps(steps: &[Step], state: &mut HeldState) -> Result<(), String> {
+    for step in steps {
+        match step {
+            Step::Delay(_) | Step::MoveTo { .. } | Step::Scroll { .. } => {}
+            Step::Click(button) => {
+                if state.is_held(*button) {
+                    let name = button_name(*button);
+                    return Err(t!(
+                        "error-click-while-held",
+                        click = format!("{name}_click"),
+                        button = button_word(*button),
+                        up = format!("{name}_up")
+                    )
+                    .to_string());
+                }
+            }
+            Step::Press(button) => {
+                if state.is_held(*button) {
+                    return Err(t!(
+                        "error-press-already-held",
+                        down = format!("{}_down", button_name(*button)),
+                        button = button_word(*button)
+                    )
+                    .to_string());
+                }
+                state.set(*button, true);
+            }
+            Step::Release(button) => {
+                if !state.is_held(*button) {
+                    return Err(t!(
+                        "error-release-without-press",
+                        up = format!("{}_up", button_name(*button)),
+                        down = format!("{}_down", button_name(*button))
+                    )
+                    .to_string());
+                }
+                state.set(*button, false);
+            }
+            Step::Repeat { times, body } => {
+                // Each iteration is a deterministic transition over at most four states. Once a
+                // state repeats, skip whole cycles, then simulate the remainder so the state left
+                // for the commands after this repeat is exact.
+                let mut first_seen: [Option<u32>; 4] = [None; 4];
+                let mut iteration = 0u32;
+                while iteration < *times {
+                    let index = usize::from(state.0);
+                    if let Some(first) = first_seen[index] {
+                        let cycle = (iteration - first) as usize;
+                        let remaining = ((*times - iteration) as usize) % cycle;
+                        for _ in 0..remaining {
+                            validate_steps(body, state)?;
+                        }
+                        break;
+                    }
+                    first_seen[index] = Some(iteration);
+                    validate_steps(body, state)?;
+                    iteration += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+    }
+}
+
+fn button_word(button: MouseButton) -> String {
+    match button {
+        MouseButton::Left => t!("button-left").to_string(),
+        MouseButton::Right => t!("button-right").to_string(),
+    }
 }
 
 struct Frame {
@@ -475,6 +597,56 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn button_state_errors_are_rejected_before_execution() {
+        let _language = crate::i18n::test_support::english();
+        for (source, expected) in [
+            (
+                "left_down\nleft_down",
+                "left_down cannot run while the left button is already held.",
+            ),
+            (
+                "left_down\nleft_click",
+                "left_click cannot run while the left button is held. Release it with left_up first.",
+            ),
+            ("left_up", "left_up has no matching left_down."),
+            (
+                "left_down\nright_down",
+                "The script ended with a mouse button still held. Add the matching left_up or right_up.",
+            ),
+            (
+                "repeat 1000000\n  left_down\nend",
+                "left_down cannot run while the left button is already held.",
+            ),
+            (
+                "repeat 5\n  left_down\n  left_up\nend\nleft_up",
+                "left_up has no matching left_down.",
+            ),
+        ] {
+            let script = Script::parse(source).expect("syntax should still parse");
+            assert_eq!(
+                script.validate_button_state().unwrap_err(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn button_state_validation_accepts_matched_and_nested_repeats() {
+        let _language = crate::i18n::test_support::english();
+        for source in [
+            "left_down\nleft_up",
+            "left_down\nright_down\nright_up\nleft_up",
+            "repeat 1000000\n  delay 0\nend",
+            "repeat 3\n  left_down\n  repeat 2\n    right_down\n    right_up\n  end\n  left_up\nend",
+            "repeat 5\n  right_click\nend\nright_down\nright_up",
+        ] {
+            let script = Script::parse(source).expect("syntax should parse");
+            assert!(script.validate_button_state().is_ok(), "{source}");
+        }
     }
 
     #[test]
