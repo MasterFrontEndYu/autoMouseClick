@@ -16,6 +16,8 @@
 #[cfg(windows)]
 use std::cell::RefCell;
 #[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +74,10 @@ struct PollThread {
     thread_id: u32,
     #[cfg(windows)]
     running: Arc<AtomicBool>,
+    /// Shared with the hook callback; clearing it immediately stops the hook from recording or
+    /// swallowing keys, even if the capture thread cannot be joined and is left detached.
+    #[cfg(windows)]
+    capturing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -86,6 +92,10 @@ impl PollThread {
     }
 
     fn stop(mut self) {
+        #[cfg(windows)]
+        {
+            self.capturing.store(false, Ordering::Release);
+        }
         #[cfg(windows)]
         if self.is_running() {
             use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -297,6 +307,10 @@ struct HookSink {
     waker: Waker,
     process_id: u32,
     modifiers: ModifierState,
+    capturing: Arc<AtomicBool>,
+    /// Keys whose key-down was swallowed while recording, so their key-up is swallowed too and
+    /// keys held before recording started cannot leave a stuck modifier behind.
+    swallowed_keys: HashSet<u16>,
 }
 
 /// Tracks physical modifier transitions in the hook thread. Low-level keyboard hooks run before
@@ -318,6 +332,29 @@ struct ModifierState {
 
 #[cfg(windows)]
 impl ModifierState {
+    /// Reads the physical modifier state once when the hook is installed so a modifier already
+    /// held before recording started is included in the first captured combination. Subsequent
+    /// events are maintained by [`Self::update`] from the hook's own key stream.
+    fn from_os() -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+        let down = |virtual_key: u16| -> bool {
+            // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
+            unsafe { (GetAsyncKeyState(i32::from(virtual_key)) as u16) & 0x8000 != 0 }
+        };
+        Self {
+            left_ctrl: down(0xA2),     // VK_LCONTROL
+            right_ctrl: down(0xA3),    // VK_RCONTROL
+            generic_ctrl: down(0x11),  // VK_CONTROL
+            left_alt: down(0xA4),      // VK_LMENU
+            right_alt: down(0xA5),     // VK_RMENU
+            generic_alt: down(0x12),   // VK_MENU
+            left_shift: down(0xA0),    // VK_LSHIFT
+            right_shift: down(0xA1),   // VK_RSHIFT
+            generic_shift: down(0x10), // VK_SHIFT
+        }
+    }
+
     fn update(&mut self, virtual_key: u16, down: bool) {
         match virtual_key {
             0x11 => self.generic_ctrl = down,  // VK_CONTROL
@@ -357,6 +394,7 @@ thread_local! {
 #[cfg(windows)]
 struct RunningGuard {
     running: Arc<AtomicBool>,
+    capturing: Arc<AtomicBool>,
     waker: Waker,
     notify: bool,
 }
@@ -364,6 +402,7 @@ struct RunningGuard {
 #[cfg(windows)]
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        self.capturing.store(false, Ordering::Release);
         self.running.store(false, Ordering::Release);
         if self.notify {
             self.waker.wake();
@@ -382,10 +421,20 @@ fn is_recordable_virtual_key(virtual_key: u16) -> bool {
 fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThread, String> {
     let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
     let running = Arc::new(AtomicBool::new(true));
+    let capturing = Arc::new(AtomicBool::new(true));
     let capture_running = Arc::clone(&running);
+    let capture_capturing = Arc::clone(&capturing);
     let thread = thread::Builder::new()
         .name("auto-mouse-key-recording".to_owned())
-        .spawn(move || capture_keys(sender, waker, ready_sender, capture_running))
+        .spawn(move || {
+            capture_keys(
+                sender,
+                waker,
+                ready_sender,
+                capture_running,
+                capture_capturing,
+            )
+        })
         .map_err(|error| {
             t!("error-start-recorder-thread", detail = error.to_string()).to_string()
         })?;
@@ -394,6 +443,7 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
         Ok(Ok(thread_id)) => Ok(PollThread {
             thread_id,
             running,
+            capturing,
             thread: Some(thread),
         }),
         Ok(Err(error)) => {
@@ -413,6 +463,7 @@ fn capture_keys(
     waker: Waker,
     ready: Sender<Result<u32, String>>,
     running: Arc<AtomicBool>,
+    capturing: Arc<AtomicBool>,
 ) {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -432,6 +483,7 @@ fn capture_keys(
 
     let mut guard = RunningGuard {
         running,
+        capturing: Arc::clone(&capturing),
         waker: waker.clone(),
         notify: true,
     };
@@ -442,7 +494,9 @@ fn capture_keys(
             sender,
             waker,
             process_id,
-            modifiers: ModifierState::default(),
+            modifiers: ModifierState::from_os(),
+            capturing,
+            swallowed_keys: HashSet::new(),
         });
     });
 
@@ -541,49 +595,61 @@ unsafe extern "system" fn keyboard_hook(
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // Once focus has moved to another application (mouse click on another window), never record
-    // or swallow its keyboard input even if this frame has not yet cancelled the recording.
-    let ours = HOOK_SINK
-        .try_with(|sink| {
-            let sink = sink.borrow();
-            let Some(sink) = sink.as_ref() else {
-                return false;
-            };
-            foreground_belongs_to_process(sink.process_id)
-        })
-        .unwrap_or(false);
-
     // SAFETY: for a low-level keyboard hook with code >= 0, lparam points to a valid
     // KBDLLHOOKSTRUCT for the duration of this callback.
     let keyboard = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    if let Ok(virtual_key) = u16::try_from(keyboard.vkCode) {
-        let _ = HOOK_SINK.try_with(|sink| {
+    let virtual_key = u16::try_from(keyboard.vkCode).ok();
+
+    // Once focus has moved to another application (mouse click on another window), never record
+    // or swallow its keyboard input even if this frame has not yet cancelled the recording.
+    // The shared `capturing` flag lets the UI stop swallowing immediately when recording ends,
+    // even if a stuck capture thread has to be detached.
+    let swallow = HOOK_SINK
+        .try_with(|sink| {
             let Ok(mut sink) = sink.try_borrow_mut() else {
-                return;
+                return false;
             };
             let Some(sink) = sink.as_mut() else {
-                return;
+                return false;
             };
+            let ours = foreground_belongs_to_process(sink.process_id);
+            let capturing = ours && sink.capturing.load(Ordering::Acquire);
+            let Some(virtual_key) = virtual_key else {
+                return capturing;
+            };
+
             // Track physical modifier transitions even while another app has focus, so a
             // modifier held or released outside this window does not leave a stale flag when
             // focus returns. Only keys pressed inside this app are reported as recordings.
             sink.modifiers.update(virtual_key, key_down);
-            if ours && key_down && is_recordable_virtual_key(virtual_key) {
-                let event = RawKeyEvent {
-                    virtual_key,
-                    ctrl: sink.modifiers.ctrl(),
-                    alt: sink.modifiers.alt(),
-                    shift: sink.modifiers.shift(),
-                };
-                let _ = sink.sender.send(event);
-                sink.waker.wake();
+            if capturing && key_down {
+                sink.swallowed_keys.insert(virtual_key);
+                if is_recordable_virtual_key(virtual_key) {
+                    let event = RawKeyEvent {
+                        virtual_key,
+                        ctrl: sink.modifiers.ctrl(),
+                        alt: sink.modifiers.alt(),
+                        shift: sink.modifiers.shift(),
+                    };
+                    let _ = sink.sender.send(event);
+                    sink.waker.wake();
+                }
             }
-        });
-    }
 
-    if ours {
-        // Swallow the event while recording, including modifier keys and the matching key-up,
-        // so system shortcuts (Alt+F4, Alt+Tab, ...) and the app's controls cannot react.
+            if key_down {
+                capturing
+            } else {
+                // Only swallow the matching key-up for a key-down that was actually swallowed.
+                // Keys already held before recording started keep their normal key-up, so the
+                // foreground window cannot be left with a stuck modifier.
+                sink.swallowed_keys.remove(&virtual_key) && ours
+            }
+        })
+        .unwrap_or(false);
+
+    if swallow {
+        // Swallow key events while recording, including modifier keys and matching key-ups, so
+        // system shortcuts (Alt+F4, Alt+Tab, ...) and the app's controls cannot react.
         LRESULT(1)
     } else {
         // SAFETY: forward events for other applications unchanged.
@@ -847,11 +913,14 @@ mod tests {
             .unwrap();
         assert!(recorder.is_recording());
         assert!(recorder.poller.is_some());
+        let capturing = Arc::clone(&recorder.poller.as_ref().unwrap().capturing);
+        assert!(capturing.load(Ordering::Acquire));
 
-        // Cancelling finishes the recording, which posts the stop message and joins the thread.
+        // Cancelling finishes the recording, disables the hook immediately and joins the thread.
         assert_eq!(recorder.cancel(), Some(Hotkey::F1));
         assert!(!recorder.is_recording());
         assert!(recorder.poller.is_none());
+        assert!(!capturing.load(Ordering::Acquire));
     }
 
     #[cfg(windows)]
@@ -890,6 +959,7 @@ mod tests {
         recorder.poller = Some(PollThread {
             thread_id: 0,
             running: Arc::new(AtomicBool::new(false)),
+            capturing: Arc::new(AtomicBool::new(false)),
             thread: Some(thread),
         });
 

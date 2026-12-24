@@ -245,6 +245,34 @@ const HOTKEY_ID: i32 = 0x233;
 #[cfg(windows)]
 const STOP_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
+/// Releases the registration on every exit from the listener thread, including panics, and
+/// clears the shared running flag so a stuck entry can never outlive its registration.
+#[cfg(windows)]
+struct ListenerGuard {
+    running: Arc<AtomicBool>,
+    waker: Waker,
+    notify: bool,
+    registered: bool,
+}
+
+#[cfg(windows)]
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+
+            // SAFETY: the guard is dropped on the listener thread that registered the key.
+            unsafe {
+                let _ = UnregisterHotKey(None, HOTKEY_ID);
+            }
+        }
+        self.running.store(false, Ordering::Release);
+        if self.notify {
+            self.waker.wake();
+        }
+    }
+}
+
 #[cfg(windows)]
 fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
     let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
@@ -287,7 +315,6 @@ fn listener(
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-        UnregisterHotKey,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_HOTKEY,
@@ -314,9 +341,16 @@ fn listener(
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
     }
 
+    let mut guard = ListenerGuard {
+        running,
+        waker: waker.clone(),
+        notify: true,
+        registered: false,
+    };
     let registered =
         unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
+        guard.notify = false;
         let _ = ready.send(Err(t!(
             "error-hotkey-register",
             combo = combo.to_string(),
@@ -325,12 +359,12 @@ fn listener(
         .to_string()));
         return;
     }
+    guard.registered = true;
 
     // SAFETY: GetCurrentThreadId has no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
     let _ = ready.send(Ok(thread_id));
 
-    let mut stopped_cleanly = false;
     loop {
         // SAFETY: `message` is a valid MSG and this thread owns its message queue.
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
@@ -339,7 +373,7 @@ fn listener(
             break;
         }
         if message.message == STOP_MESSAGE {
-            stopped_cleanly = true;
+            guard.notify = false;
             break;
         }
         if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
@@ -348,16 +382,8 @@ fn listener(
         }
     }
 
-    // Unregister from the same thread that registered, before the thread ends.
-    unsafe {
-        let _ = UnregisterHotKey(None, HOTKEY_ID);
-    }
-    running.store(false, Ordering::Release);
-    if !stopped_cleanly {
-        // An unexpected exit leaves no global hotkey; wake the UI so it can re-register it
-        // instead of waiting for an unrelated user event.
-        waker.wake();
-    }
+    // Dropping the guard unregisters on this thread, clears the running flag and, for an
+    // unexpected exit, wakes the UI so it can re-register the hotkey.
 }
 
 #[cfg(test)]
@@ -471,6 +497,29 @@ mod tests {
         running.store(false, Ordering::Release);
         service.prune_stalled();
         assert!(service.stalled.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_listener_guard_clears_state_and_wakes_when_the_thread_unwinds() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let running = Arc::new(AtomicBool::new(true));
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = Arc::clone(&woke);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ListenerGuard {
+                running: Arc::clone(&running),
+                waker: Waker::new(move || woke_flag.store(true, Ordering::Release)),
+                notify: true,
+                registered: false,
+            };
+            panic!("simulated listener panic");
+        }));
+
+        assert!(result.is_err());
+        assert!(!running.load(Ordering::Acquire));
+        assert!(woke.load(Ordering::Acquire));
     }
 
     #[cfg(windows)]

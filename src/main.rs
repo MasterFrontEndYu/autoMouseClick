@@ -239,7 +239,12 @@ impl AutoMouseClick {
                 | ScriptMode::ScrollDown => t!("job-stopped", count = completed).to_string(),
                 ScriptMode::Custom => t!("job-stopped-steps", count = completed).to_string(),
                 ScriptMode::LaunchProgram => t!("job-stopped-program").to_string(),
-                ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-stopped-hold").to_string(),
+                ScriptMode::LeftHold | ScriptMode::RightHold => if report.hold_pressed {
+                    t!("job-stopped-hold")
+                } else {
+                    t!("job-stopped-hold-before-start")
+                }
+                .to_string(),
             };
             self.notify_kind(notification::NotificationKind::Info, message);
         } else {
@@ -254,6 +259,8 @@ impl AutoMouseClick {
                 | ScriptMode::ScrollDown => t!("job-finished", count = completed).to_string(),
                 ScriptMode::Custom => t!("job-finished-steps", count = completed).to_string(),
                 ScriptMode::LaunchProgram => t!("job-finished-program").to_string(),
+                // Defensive only: hold jobs wait until stopped and normally finish through the
+                // cancelled branch above.
                 ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-finished-hold").to_string(),
             };
             self.notify_kind(notification::NotificationKind::Success, message);
@@ -980,6 +987,7 @@ mod tests {
             completed: 3,
             cancelled: false,
             error: None,
+            hold_pressed: false,
         });
         assert_eq!(
             app.notices.front().map(|notice| notice.message.as_str()),
@@ -996,6 +1004,7 @@ mod tests {
             completed: 1,
             cancelled: true,
             error: None,
+            hold_pressed: false,
         });
         assert_eq!(
             app.notices.back().map(|notice| notice.message.as_str()),
@@ -1030,30 +1039,42 @@ mod tests {
             completed: 4,
             cancelled: false,
             error: None,
+            hold_pressed: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::Custom,
             completed: 2,
             cancelled: true,
             error: None,
+            hold_pressed: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LaunchProgram,
             completed: 1,
             cancelled: false,
             error: None,
+            hold_pressed: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LaunchProgram,
             completed: 0,
             cancelled: true,
             error: None,
+            hold_pressed: false,
         });
         app.handle_report(JobReport {
             mode: ScriptMode::LeftHold,
             completed: 0,
             cancelled: true,
             error: None,
+            hold_pressed: true,
+        });
+        app.handle_report(JobReport {
+            mode: ScriptMode::LeftHold,
+            completed: 0,
+            cancelled: true,
+            error: None,
+            hold_pressed: false,
         });
 
         let messages: Vec<_> = app
@@ -1069,6 +1090,7 @@ mod tests {
                 "Program launched.",
                 "Program launch stopped before starting.",
                 "Long press stopped; the mouse button was released.",
+                "Long press stopped before the mouse button was pressed.",
             ]
         );
         assert_eq!(
@@ -1080,6 +1102,7 @@ mod tests {
                 notification::NotificationKind::Success,
                 notification::NotificationKind::Info,
                 notification::NotificationKind::Success,
+                notification::NotificationKind::Info,
                 notification::NotificationKind::Info,
                 notification::NotificationKind::Info,
             ]
@@ -1124,6 +1147,7 @@ mod tests {
             completed: 0,
             cancelled: true,
             error: Some("release failed".to_owned()),
+            hold_pressed: true,
         });
 
         assert_eq!(

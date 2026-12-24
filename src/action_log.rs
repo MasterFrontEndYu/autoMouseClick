@@ -14,9 +14,9 @@ use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cpui::Waker;
+use cpui::{Waker, t};
 
 use crate::clock::{self, LocalNow};
 
@@ -24,6 +24,8 @@ use crate::clock::{self, LocalNow};
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// Maximum number of queued lines before the UI thread refuses more without blocking.
 const QUEUE_CAPACITY: usize = 64;
+/// How long shutdown waits for queued log lines to be flushed before detaching the writer.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Where the action log lives: next to `settings.ini` in the application data directory.
 pub fn file_path() -> PathBuf {
@@ -186,13 +188,13 @@ impl ActionLog {
             return Err(error.clone());
         }
         let Some(commands) = &self.commands else {
-            return Err("the log writer is unavailable".to_owned());
+            return Err(t!("error-log-writer-unavailable").to_string());
         };
         match commands.try_send(Command::Line(message.into())) {
             Ok(()) => Ok(()),
-            Err(mpsc::TrySendError::Full(_)) => Err("the action log queue is full".to_owned()),
+            Err(mpsc::TrySendError::Full(_)) => Err(t!("error-log-queue-full").to_string()),
             Err(mpsc::TrySendError::Disconnected(_)) => {
-                Err("the action log writer stopped".to_owned())
+                Err(t!("error-log-writer-stopped").to_string())
             }
         }
     }
@@ -219,10 +221,15 @@ impl ActionLog {
 impl Drop for ActionLog {
     fn drop(&mut self) {
         // Dropping the sender closes the queue; the worker drains every line already queued
-        // before exiting, and joining waits for that final flush.
+        // before exiting. Waiting is bounded so a stalled disk or locked file cannot keep the
+        // UI thread from exiting.
         self.commands.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && !crate::threading::join_with_timeout(worker, SHUTDOWN_TIMEOUT)
+        {
+            eprintln!(
+                "The action log writer did not stop within {SHUTDOWN_TIMEOUT:?}; detaching it"
+            );
         }
     }
 }
@@ -346,5 +353,47 @@ mod tests {
         assert!(lines[1].ends_with(" job finished completed=3"));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dropping_the_writer_drains_queued_lines_before_returning() {
+        let path = unique_path("action-log-drop");
+        {
+            let log = ActionLog::new(path.clone());
+            log.append("job started mode=left-click").unwrap();
+            log.append("job stopped completed=1").unwrap();
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" job started mode=left-click"));
+        assert!(lines[1].ends_with(" job stopped completed=1"));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_full_queue_is_rejected_without_blocking_the_caller() {
+        let _language = crate::i18n::test_support::english();
+        let path = unique_path("action-log-full");
+        let (command_sender, _commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        let (_result_sender, results) = mpsc::channel();
+        let log = ActionLog {
+            path,
+            commands: Some(command_sender),
+            results,
+            waker: Arc::new(Mutex::new(None)),
+            worker: None,
+            spawn_error: None,
+        };
+        for index in 0..QUEUE_CAPACITY {
+            log.append(format!("line {index}")).unwrap();
+        }
+
+        assert_eq!(
+            log.append("overflow").unwrap_err(),
+            "The action log queue is full."
+        );
     }
 }

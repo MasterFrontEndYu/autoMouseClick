@@ -28,6 +28,7 @@ job-finished-program = 程序已启动。
 job-stopped-program = 启动程序已停止，尚未启动。
 job-finished-hold = 长按已完成，鼠标按键已释放。
 job-stopped-hold = 长按已停止，鼠标按键已释放。
+job-stopped-hold-before-start = 长按已停止，尚未按下鼠标按键。
 
 mode-left-click = 左键
 mode-right-click = 右键
@@ -118,3 +119,6 @@ error-install-key-hook = 无法安装键盘监听：{ $detail }
 error-hotkey-listener-stuck = 快捷键 { $combo } 的上一个监听线程尚未退出，暂时无法重新注册，请稍后再试。
 error-save-settings = 无法保存设置：{ $detail }
 error-log-actions = 无法写入动作日志 “{ $path }”：{ $detail }
+error-log-writer-unavailable = 动作日志写入线程不可用。
+error-log-queue-full = 动作日志队列已满。
+error-log-writer-stopped = 动作日志写入线程已停止。

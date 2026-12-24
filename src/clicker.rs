@@ -112,6 +112,9 @@ pub struct JobReport {
     pub completed: u32,
     pub cancelled: bool,
     pub error: Option<String>,
+    /// Whether a hold-mode job actually pressed the mouse button. A hold stopped during the
+    /// countdown or schedule wait never pressed anything, so its notice must not claim release.
+    pub hold_pressed: bool,
 }
 
 impl JobReport {
@@ -121,6 +124,7 @@ impl JobReport {
             completed,
             cancelled: false,
             error: None,
+            hold_pressed: false,
         }
     }
 
@@ -130,6 +134,7 @@ impl JobReport {
             completed,
             cancelled: true,
             error: None,
+            hold_pressed: false,
         }
     }
 
@@ -139,6 +144,7 @@ impl JobReport {
             completed,
             cancelled: false,
             error: Some(error.into()),
+            hold_pressed: false,
         }
     }
 }
@@ -481,7 +487,13 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
     let _ = cancel.recv();
 
     match held.release(button) {
-        Ok(()) => JobReport::cancelled(mode, 0),
+        Ok(()) => JobReport {
+            mode,
+            completed: 0,
+            cancelled: true,
+            error: None,
+            hold_pressed: true,
+        },
         Err(error) => {
             let error = held.release_all().err().unwrap_or(error);
             JobReport {
@@ -489,6 +501,7 @@ fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -
                 completed: 0,
                 cancelled: true,
                 error: Some(t!("error-release-button", detail = error).to_string()),
+                hold_pressed: true,
             }
         }
     }
@@ -526,6 +539,7 @@ fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> 
             cancelled: true,
             error: release_error
                 .map(|error| t!("error-release-held-after-stop", detail = error).to_string()),
+            hold_pressed: false,
         },
         Err(ScriptStop::Failed(error)) => {
             let error = match release_error {
@@ -877,6 +891,7 @@ mod tests {
         right_down: Cell<bool>,
         fail_press: Cell<bool>,
         fail_releases_remaining: Cell<u32>,
+        press_notify: Option<Sender<()>>,
     }
 
     impl FakeBackend {
@@ -907,6 +922,9 @@ mod tests {
                 return Err("fake press failure".to_owned());
             }
             self.button(button).set(true);
+            if let Some(notify) = &self.press_notify {
+                let _ = notify.send(());
+            }
             Ok(())
         }
 
@@ -1360,6 +1378,32 @@ mod tests {
         assert!(!report.cancelled);
         assert_eq!(backend.press_attempts.get(), 1);
         assert_eq!(backend.release_attempts.get(), 2);
+        assert!(!backend.is_stuck());
+    }
+
+    #[test]
+    fn a_hold_stopped_before_pressing_is_distinguishable_from_a_released_hold() {
+        let (cancel_sender, cancel) = mpsc::channel::<()>();
+        drop(cancel_sender);
+        let before = execute_with(&FakeBackend::default(), task(ScriptMode::LeftHold), &cancel);
+        assert!(before.cancelled);
+        assert!(!before.hold_pressed);
+
+        let (press_sender, press_receiver) = mpsc::channel();
+        let (cancel_sender, cancel_receiver) = mpsc::channel::<()>();
+        let canceller = thread::spawn(move || {
+            press_receiver.recv().unwrap();
+            cancel_sender.send(()).unwrap();
+        });
+        let backend = FakeBackend {
+            press_notify: Some(press_sender),
+            ..FakeBackend::default()
+        };
+        let after = run_hold(&backend, MouseButton::Left, &cancel_receiver);
+        canceller.join().unwrap();
+
+        assert!(after.cancelled);
+        assert!(after.hold_pressed);
         assert!(!backend.is_stuck());
     }
 

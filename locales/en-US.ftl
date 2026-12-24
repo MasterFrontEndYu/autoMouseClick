@@ -40,6 +40,7 @@ job-finished-program = Program launched.
 job-stopped-program = Program launch stopped before starting.
 job-finished-hold = Long press finished; the mouse button was released.
 job-stopped-hold = Long press stopped; the mouse button was released.
+job-stopped-hold-before-start = Long press stopped before the mouse button was pressed.
 
 mode-left-click = Left click
 mode-right-click = Right click
@@ -133,3 +134,6 @@ error-install-key-hook = Could not install the keyboard hook: { $detail }
 error-hotkey-listener-stuck = The previous listener for hotkey { $combo } has not exited yet; try again shortly.
 error-save-settings = Could not save settings: { $detail }
 error-log-actions = Could not write the action log "{ $path }": { $detail }
+error-log-writer-unavailable = The action log writer is unavailable.
+error-log-queue-full = The action log queue is full.
+error-log-writer-stopped = The action log writer stopped.
