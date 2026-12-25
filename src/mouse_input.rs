@@ -43,44 +43,33 @@ pub fn move_to(x: i32, y: i32) -> Result<(), String> {
 
 /// Holds a mouse button down. The caller must always call [`release`] afterwards.
 pub fn press(button: MouseButton) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN,
-        };
-
-        let flag = match button {
-            MouseButton::Left => MOUSEEVENTF_LEFTDOWN,
-            MouseButton::Right => MOUSEEVENTF_RIGHTDOWN,
-        };
-        send(&[mouse_input(flag, 0)])
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = button;
-        Err(t!("error-mouse-windows-only").to_string())
-    }
+    send_button(button, true)
 }
 
 /// Releases a button previously held with [`press`].
 pub fn release(button: MouseButton) -> Result<(), String> {
+    send_button(button, false)
+}
+
+fn send_button(button: MouseButton, down: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         };
 
-        let flag = match button {
-            MouseButton::Left => MOUSEEVENTF_LEFTUP,
-            MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+        let flag = match (button, down) {
+            (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+            (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
         };
         send(&[mouse_input(flag, 0)])
     }
 
     #[cfg(not(windows))]
     {
-        let _ = button;
+        let _ = (button, down);
         Err(t!("error-mouse-windows-only").to_string())
     }
 }

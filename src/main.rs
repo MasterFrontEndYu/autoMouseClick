@@ -12,6 +12,8 @@ mod i18n;
 mod mouse_input;
 mod notification;
 mod script;
+#[cfg(test)]
+mod test_support;
 mod theme;
 mod threading;
 mod title_bar;
@@ -53,6 +55,45 @@ const WINDOW_HEIGHT: f32 = CARD_HEIGHT + 2.0 * SHADOW_PADDING;
 /// Delay before retrying a failed settings save without waiting for another edit.
 const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// Persistence bookkeeping for the current settings: the last successful baseline, the most
+/// recent attempt, and the backoff state for a failed save.
+struct SaveState {
+    last_saved: Settings,
+    /// The last settings whose save was attempted. While an attempt is waiting for its retry
+    /// deadline this prevents retrying every frame; changing a setting allows an immediate try.
+    last_save_attempt: Option<Settings>,
+    /// The latest save failure. The title bar keeps a warning icon while this is set, until a
+    /// save succeeds or the user returns to the already-persisted settings.
+    save_error: Option<String>,
+    save_retry_at: Option<Instant>,
+    /// Whether one background timer is already waiting to wake us for the next save retry.
+    /// There is at most one such thread, even when several edits fail before it fires.
+    save_retry_pending: Arc<AtomicBool>,
+    /// Set when a retry timer thread could not be created for the current deadline. It keeps the
+    /// UI from attempting to spawn a broken timer on every frame; a new save attempt clears it.
+    save_retry_timer_failed: bool,
+}
+
+impl SaveState {
+    fn new(settings: Settings) -> Self {
+        Self {
+            last_saved: settings,
+            last_save_attempt: None,
+            save_error: None,
+            save_retry_at: None,
+            save_retry_pending: Arc::new(AtomicBool::new(false)),
+            save_retry_timer_failed: false,
+        }
+    }
+
+    fn clear_failure(&mut self) {
+        self.last_save_attempt = None;
+        self.save_error = None;
+        self.save_retry_at = None;
+        self.save_retry_timer_failed = false;
+    }
+}
+
 struct AutoMouseClick {
     config: ClickConfig,
     calendar_armed: bool,
@@ -73,20 +114,7 @@ struct AutoMouseClick {
     /// The latest action log write failure, used to avoid repeating the same notice.
     log_error: Option<String>,
     notices: VecDeque<notification::Notice>,
-    last_saved: Settings,
-    /// The last settings whose save was attempted. While an attempt is waiting for its retry
-    /// deadline this prevents retrying every frame; changing a setting allows an immediate try.
-    last_save_attempt: Option<Settings>,
-    /// The latest save failure. The title bar keeps a warning icon while this is set, until a
-    /// save succeeds or the user returns to the already-persisted settings.
-    save_error: Option<String>,
-    save_retry_at: Option<Instant>,
-    /// Whether one background timer is already waiting to wake us for the next save retry.
-    /// There is at most one such thread, even when several edits fail before it fires.
-    save_retry_pending: Arc<AtomicBool>,
-    /// Set when a retry timer thread could not be created for the current deadline. It keeps the
-    /// UI from attempting to spawn a broken timer on every frame; a new save attempt clears it.
-    save_retry_timer_failed: bool,
+    save: SaveState,
     /// The notification currently sliding in, staying or fading out at the card's bottom edge.
     active_notification: Option<notification::Notification>,
 }
@@ -107,12 +135,7 @@ impl AutoMouseClick {
             action_log: action_log::ActionLog::new(action_log::file_path()),
             log_error: None,
             notices: VecDeque::new(),
-            last_saved: settings,
-            last_save_attempt: None,
-            save_error: None,
-            save_retry_at: None,
-            save_retry_pending: Arc::new(AtomicBool::new(false)),
-            save_retry_timer_failed: false,
+            save: SaveState::new(settings),
             active_notification: None,
         }
     }
@@ -211,8 +234,6 @@ impl AutoMouseClick {
     fn handle_report(&mut self, report: JobReport) {
         let logging = self.job_logging;
         self.job_logging = false;
-        let mode = report.mode;
-        let completed = report.completed;
         if let Some(error) = report.error {
             if logging {
                 let outcome = if report.cancelled {
@@ -221,7 +242,8 @@ impl AutoMouseClick {
                     "failed"
                 };
                 let line = format!(
-                    "job {outcome} completed={completed} error={}",
+                    "job {outcome} completed={} error={}",
+                    report.completed,
                     action_log::quote(&error)
                 );
                 self.log_line(&line);
@@ -230,49 +252,28 @@ impl AutoMouseClick {
         } else if report.cancelled {
             if logging {
                 let line = if report.launch_pending {
-                    format!("job stopped completed={completed} launch_pending=true")
+                    format!(
+                        "job stopped completed={} launch_pending=true",
+                        report.completed
+                    )
                 } else {
-                    format!("job stopped completed={completed}")
+                    format!("job stopped completed={}", report.completed)
                 };
                 self.log_line(&line);
             }
-            let message = match mode {
-                ScriptMode::LeftClick
-                | ScriptMode::RightClick
-                | ScriptMode::ScrollUp
-                | ScriptMode::ScrollDown => t!("job-stopped", count = completed).to_string(),
-                ScriptMode::Custom => t!("job-stopped-steps", count = completed).to_string(),
-                ScriptMode::LaunchProgram => if report.launch_pending {
-                    t!("job-stopped-program-pending")
-                } else {
-                    t!("job-stopped-program")
-                }
-                .to_string(),
-                ScriptMode::LeftHold | ScriptMode::RightHold => if report.hold_pressed {
-                    t!("job-stopped-hold")
-                } else {
-                    t!("job-stopped-hold-before-start")
-                }
-                .to_string(),
-            };
-            self.notify_kind(notification::NotificationKind::Info, message);
+            self.notify_kind(
+                notification::NotificationKind::Info,
+                stopped_notice(&report),
+            );
         } else {
             if logging {
-                let line = format!("job finished completed={completed}");
+                let line = format!("job finished completed={}", report.completed);
                 self.log_line(&line);
             }
-            let message = match mode {
-                ScriptMode::LeftClick
-                | ScriptMode::RightClick
-                | ScriptMode::ScrollUp
-                | ScriptMode::ScrollDown => t!("job-finished", count = completed).to_string(),
-                ScriptMode::Custom => t!("job-finished-steps", count = completed).to_string(),
-                ScriptMode::LaunchProgram => t!("job-finished-program").to_string(),
-                // Defensive only: hold jobs wait until stopped and normally finish through the
-                // cancelled branch above.
-                ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-finished-hold").to_string(),
-            };
-            self.notify_kind(notification::NotificationKind::Success, message);
+            self.notify_kind(
+                notification::NotificationKind::Success,
+                finished_notice(report.mode, report.completed),
+            );
         }
     }
 
@@ -374,41 +375,40 @@ impl AutoMouseClick {
             return None;
         }
         let settings = Settings::current(&self.config);
-        if self.last_saved.same_persisted(&settings) {
+        if self.save.last_saved.same_persisted(&settings) {
             // Returning to the saved settings clears any failed attempt, so changing back to the
             // same unsaved value later is allowed to try again.
-            self.last_save_attempt = None;
-            self.save_error = None;
-            self.save_retry_at = None;
-            self.save_retry_timer_failed = false;
+            self.save.clear_failure();
             return None;
         }
         if self
+            .save
             .last_save_attempt
             .as_ref()
             .is_some_and(|attempt| attempt.same_persisted(&settings))
             && self
+                .save
                 .save_retry_at
                 .is_none_or(|retry_at| Instant::now() < retry_at)
         {
             return None;
         }
-        self.last_save_attempt = Some(settings.clone());
-        self.save_retry_at = None;
-        self.save_retry_timer_failed = false;
+        self.save.last_save_attempt = Some(settings.clone());
+        self.save.save_retry_at = None;
+        self.save.save_retry_timer_failed = false;
         match settings.save_to(path) {
             Ok(()) => {
-                self.last_saved = settings;
-                self.last_save_attempt = None;
-                self.save_error = None;
-                self.save_retry_timer_failed = false;
+                self.save.last_saved = settings;
+                self.save.last_save_attempt = None;
+                self.save.save_error = None;
+                self.save.save_retry_timer_failed = false;
                 Some(Ok(()))
             }
             Err(error) => {
                 let message = t!("error-save-settings", detail = error.to_string()).to_string();
-                let is_new_error = self.save_error.as_deref() != Some(message.as_str());
-                self.save_error = Some(message.clone());
-                self.save_retry_at = Some(Instant::now() + SAVE_RETRY_DELAY);
+                let is_new_error = self.save.save_error.as_deref() != Some(message.as_str());
+                self.save.save_error = Some(message.clone());
+                self.save.save_retry_at = Some(Instant::now() + SAVE_RETRY_DELAY);
                 if is_new_error {
                     eprintln!("{message}");
                     self.notify(message.clone());
@@ -422,14 +422,14 @@ impl AutoMouseClick {
     /// no further edits. Only the first occurrence of a save error becomes a toast; the title bar
     /// keeps a persistent warning until the settings are safely on disk or reverted.
     fn persist(&mut self, waker: &Waker) {
-        let had_error = self.save_error.is_some();
+        let had_error = self.save.save_error.is_some();
         let path = Settings::file_path();
         match self.persist_to(&path) {
             Some(Err(_)) => {
                 // Redraw the persistent warning; the retry itself is driven by the timer below.
                 waker.wake();
             }
-            _ if had_error && self.save_error.is_none() => waker.wake(),
+            _ if had_error && self.save.save_error.is_none() => waker.wake(),
             _ => {}
         }
         self.ensure_save_retry(waker);
@@ -440,22 +440,22 @@ impl AutoMouseClick {
     /// wakes, `persist` sees that the new deadline has not arrived and arms another one for the
     /// remaining time. Recording pauses persistence and therefore arms no timer.
     fn ensure_save_retry(&mut self, waker: &Waker) {
-        let Some(retry_at) = self.save_retry_at else {
+        let Some(retry_at) = self.save.save_retry_at else {
             return;
         };
-        if self.save_error.is_none()
+        if self.save.save_error.is_none()
             || self.hotkey_recorder.is_recording()
             || self.config.hotkey == Hotkey::RecordCustom
-            || self.save_retry_timer_failed
+            || self.save.save_retry_timer_failed
         {
             return;
         }
-        if self.save_retry_pending.swap(true, Ordering::AcqRel) {
+        if self.save.save_retry_pending.swap(true, Ordering::AcqRel) {
             return;
         }
         let delay = retry_at.saturating_duration_since(Instant::now());
         let waker = waker.clone();
-        let pending = Arc::clone(&self.save_retry_pending);
+        let pending = Arc::clone(&self.save.save_retry_pending);
         let spawned = std::thread::Builder::new()
             .name("auto-mouse-save-retry".to_owned())
             .spawn(move || {
@@ -464,8 +464,8 @@ impl AutoMouseClick {
                 waker.wake();
             });
         if let Err(error) = spawned {
-            self.save_retry_pending.store(false, Ordering::Release);
-            self.save_retry_timer_failed = true;
+            self.save.save_retry_pending.store(false, Ordering::Release);
+            self.save.save_retry_timer_failed = true;
             eprintln!("Could not schedule a settings retry: {error}");
         }
     }
@@ -535,7 +535,7 @@ impl App for AutoMouseClick {
                             .overflow_hidden(),
                     )
                     .children(|ui| {
-                        title_bar::show(ui, &theme, self.save_error.as_deref());
+                        title_bar::show(ui, &theme, self.save.save_error.as_deref());
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
@@ -616,6 +616,51 @@ impl Drop for AutoMouseClick {
     }
 }
 
+/// Notice shown when a job stops through Stop or cancellation.
+fn stopped_notice(report: &JobReport) -> String {
+    let mode = report.mode;
+    if mode.uses_timing() {
+        return t!("job-stopped", count = report.completed).to_string();
+    }
+    match mode {
+        ScriptMode::Custom => t!("job-stopped-steps", count = report.completed).to_string(),
+        ScriptMode::LaunchProgram => if report.launch_pending {
+            t!("job-stopped-program-pending")
+        } else {
+            t!("job-stopped-program")
+        }
+        .to_string(),
+        ScriptMode::LeftHold | ScriptMode::RightHold => if report.hold_pressed {
+            t!("job-stopped-hold")
+        } else {
+            t!("job-stopped-hold-before-start")
+        }
+        .to_string(),
+        ScriptMode::LeftClick
+        | ScriptMode::RightClick
+        | ScriptMode::ScrollUp
+        | ScriptMode::ScrollDown => unreachable!("timing modes are handled above"),
+    }
+}
+
+/// Notice shown when a job finishes normally.
+fn finished_notice(mode: ScriptMode, completed: u64) -> String {
+    if mode.uses_timing() {
+        return t!("job-finished", count = completed).to_string();
+    }
+    match mode {
+        ScriptMode::Custom => t!("job-finished-steps", count = completed).to_string(),
+        ScriptMode::LaunchProgram => t!("job-finished-program").to_string(),
+        // Defensive only: hold jobs wait until stopped and normally finish through the
+        // cancelled branch above.
+        ScriptMode::LeftHold | ScriptMode::RightHold => t!("job-finished-hold").to_string(),
+        ScriptMode::LeftClick
+        | ScriptMode::RightClick
+        | ScriptMode::ScrollUp
+        | ScriptMode::ScrollDown => unreachable!("timing modes are handled above"),
+    }
+}
+
 /// One-line description of a job for the action log. The field names and mode values are stable
 /// English keys rather than localized labels, so the log file does not change with the interface
 /// language.
@@ -669,602 +714,6 @@ fn main() -> Result<(), cpui::Error> {
 
     cpui::run(options, AutoMouseClick::new(settings))
 }
-
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use super::*;
-
-    fn unique_name(label: &str) -> String {
-        format!(
-            "autoMouseClick-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )
-    }
-
-    #[test]
-    fn exiting_while_recording_keeps_the_last_confirmed_hotkey() {
-        let path = std::env::temp_dir().join(format!("{}.ini", unique_name("recording")));
-        let initial = Settings {
-            config: ClickConfig {
-                hotkey: Hotkey::F5,
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        };
-        initial.save_to(&path).unwrap();
-
-        let mut app = AutoMouseClick::new(Settings::load_from(&path));
-        let previous = app.config.hotkey;
-        assert_eq!(previous, Hotkey::F5);
-        // Selecting Custom replaces the form selection with the transient placeholder.
-        app.config.hotkey = Hotkey::RecordCustom;
-        app.hotkey_recorder.start(previous);
-        assert!(app.persist_to(&path).is_none());
-
-        drop(app);
-        let reloaded = Settings::load_from(&path);
-        let _ = fs::remove_file(&path);
-        assert_eq!(reloaded.config.hotkey, Hotkey::F5);
-    }
-
-    #[test]
-    fn failed_saves_are_reported_and_retried_when_settings_change() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir();
-        let good_path = root.join(format!("{}.ini", unique_name("save-retry")));
-        let bad_path = root.join(unique_name("save-fail-dir"));
-        fs::create_dir_all(&bad_path).unwrap();
-
-        let initial = Settings {
-            config: ClickConfig {
-                interval: 500,
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        };
-        initial.save_to(&good_path).unwrap();
-        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
-
-        app.config.interval = 750;
-        app.notify("Earlier error");
-        let result = app.persist_to(&bad_path);
-        assert!(matches!(result, Some(Err(_))));
-        assert_eq!(app.last_saved.config.interval, 500);
-        assert_eq!(app.notices.len(), 2);
-        assert_eq!(
-            app.notices.front().map(|notice| notice.message.as_str()),
-            Some("Earlier error")
-        );
-        assert!(
-            app.notices
-                .iter()
-                .any(|notice| notice.message.contains("Could not save settings")),
-            "save failure should be shown in the UI: {:?}",
-            app.notices
-        );
-        assert!(app.save_error.is_some());
-        assert!(app.save_retry_at.is_some());
-
-        // Unchanged settings must wait for the retry deadline instead of retrying every frame.
-        app.notices.clear();
-        assert!(app.persist_to(&bad_path).is_none());
-        assert!(app.notices.is_empty());
-
-        // A later setting change retries; a successful save updates the baseline.
-        app.config.interval = 1000;
-        let result = app.persist_to(&good_path);
-        assert!(matches!(result, Some(Ok(()))));
-        assert_eq!(app.last_saved.config.interval, 1000);
-        assert!(app.notices.is_empty());
-        assert!(app.save_error.is_none());
-        assert!(app.save_retry_at.is_none());
-        assert_eq!(Settings::load_from(&good_path).config.interval, 1000);
-
-        let _ = fs::remove_file(&good_path);
-        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
-        let _ = fs::remove_dir_all(&bad_path);
-    }
-
-    #[test]
-    fn trigger_changes_do_not_save_and_first_launch_does_not_write_defaults() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir();
-        let good_path = root.join(format!("{}.ini", unique_name("trigger-save")));
-        let bad_path = root.join(unique_name("trigger-save-fail-dir"));
-        fs::create_dir_all(&bad_path).unwrap();
-
-        let initial = Settings {
-            config: ClickConfig {
-                interval: 500,
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        };
-        initial.save_to(&good_path).unwrap();
-        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
-
-        // Only the non-persisted trigger changes: this must not try to save, even to a bad path.
-        app.config.trigger_date = Some(cpui::Date::new(2099, 1, 1).unwrap());
-        app.config.trigger_time = Some(cpui::Time::new(1, 2).unwrap());
-        assert!(app.persist_to(&bad_path).is_none());
-        assert!(app.last_save_attempt.is_none());
-        assert!(app.notices.is_empty());
-
-        // Settings loaded without a language compare equal after adopting the active language,
-        // so a fresh launch does not write just to persist the fallback.
-        let mut fresh = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: None,
-        });
-        assert!(fresh.persist_to(&bad_path).is_none());
-        assert!(fresh.notices.is_empty());
-
-        let _ = fs::remove_file(&good_path);
-        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
-        let _ = fs::remove_dir_all(&bad_path);
-    }
-
-    #[test]
-    fn a_failed_save_is_retried_after_reverting_and_changing_back() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir();
-        let good_path = root.join(format!("{}.ini", unique_name("save-revert-retry")));
-        let bad_path = root.join(unique_name("save-revert-retry-dir"));
-        fs::create_dir_all(&bad_path).unwrap();
-
-        let initial = Settings {
-            config: ClickConfig {
-                interval: 500,
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        };
-        initial.save_to(&good_path).unwrap();
-        let mut app = AutoMouseClick::new(Settings::load_from(&good_path));
-
-        app.config.interval = 750;
-        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert!(!app.notices.is_empty());
-
-        // Reverting to the saved value does not save and clears the failed-attempt marker.
-        app.notices.clear();
-        app.config.interval = 500;
-        assert!(app.persist_to(&bad_path).is_none());
-        assert!(app.last_save_attempt.is_none());
-        assert!(app.save_error.is_none());
-        assert!(app.save_retry_at.is_none());
-        assert!(app.notices.is_empty());
-
-        // Changing back to the same value that failed before now tries again.
-        app.config.interval = 750;
-        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert!(!app.notices.is_empty());
-
-        let _ = fs::remove_file(&good_path);
-        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
-        let _ = fs::remove_dir_all(&bad_path);
-    }
-
-    #[test]
-    fn a_failed_save_retries_after_the_backoff_without_another_edit() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir();
-        let bad_path = root.join(unique_name("save-auto-retry-dir"));
-        fs::create_dir_all(&bad_path).unwrap();
-
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig {
-                interval: 500,
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        });
-        app.config.interval = 750;
-
-        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert_eq!(app.notices.len(), 1);
-        assert!(app.save_retry_at.is_some());
-
-        // Before the deadline the unchanged value is not retried.
-        app.notices.clear();
-        assert!(app.persist_to(&bad_path).is_none());
-        assert!(app.notices.is_empty());
-
-        // Once due, the same unchanged value is attempted again without user input. Repeating
-        // the same error updates the persistent warning without queueing another toast.
-        app.save_retry_at = Some(Instant::now());
-        assert!(matches!(app.persist_to(&bad_path), Some(Err(_))));
-        assert!(app.notices.is_empty());
-        assert!(app.save_error.is_some());
-        assert!(app.save_retry_at.is_some_and(|at| at > Instant::now()));
-
-        let _ = fs::remove_file(bad_path.with_extension("ini.tmp"));
-        let _ = fs::remove_dir_all(&bad_path);
-    }
-
-    #[test]
-    fn a_failed_save_keeps_only_one_retry_timer_alive() {
-        let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
-        let waker = Waker::new(move || {
-            let _ = wake_sender.send(());
-        });
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-        app.save_error = Some("not saved".to_owned());
-        app.save_retry_at = Some(Instant::now() + Duration::from_millis(40));
-        app.ensure_save_retry(&waker);
-        assert!(app.save_retry_pending.load(Ordering::Acquire));
-
-        // An edit moves the deadline while the first timer is still asleep. The existing timer
-        // is reused, so only one wake arrives for it.
-        app.save_retry_at = Some(Instant::now() + Duration::from_millis(40));
-        app.ensure_save_retry(&waker);
-        wake_receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the retry timer should wake the app");
-        assert!(!app.save_retry_pending.load(Ordering::Acquire));
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(
-            wake_receiver.try_recv().is_err(),
-            "a second ensure call must not spawn another timer"
-        );
-
-        // The thread clears its flag before waking; the following persist call can arm a new
-        // timer for a deadline that has not arrived yet.
-        app.save_retry_at = Some(Instant::now() + Duration::from_millis(30));
-        app.ensure_save_retry(&waker);
-        assert!(app.save_retry_pending.load(Ordering::Acquire));
-        wake_receiver
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the re-armed timer should wake the app");
-        assert!(!app.save_retry_pending.load(Ordering::Acquire));
-
-        // A timer that failed to spawn is not attempted again every frame for the same deadline.
-        app.save_retry_timer_failed = true;
-        app.save_retry_at = Some(Instant::now() + Duration::from_millis(30));
-        app.ensure_save_retry(&waker);
-        assert!(!app.save_retry_pending.load(Ordering::Acquire));
-        assert!(wake_receiver.try_recv().is_err());
-        app.save_retry_timer_failed = false;
-
-        // Recording pauses saving and therefore must not arm another timer.
-        app.hotkey_recorder.start(Hotkey::F2);
-        app.save_retry_at = Some(Instant::now());
-        app.ensure_save_retry(&waker);
-        assert!(!app.save_retry_pending.load(Ordering::Acquire));
-        assert!(wake_receiver.try_recv().is_err());
-    }
-
-    #[test]
-    fn job_start_lines_include_the_mode_specific_settings() {
-        let custom = ClickConfig {
-            script_mode: ScriptMode::Custom,
-            script_file: "C:\\scripts\\my script.msck".to_owned(),
-            trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
-            trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
-            ..ClickConfig::default()
-        };
-        assert_eq!(
-            job_start_log_line(&custom),
-            "job started mode=custom script=\"C:\\\\scripts\\\\my script.msck\" schedule=\"2026-12-24 09:30\""
-        );
-
-        let clicks = ClickConfig {
-            script_mode: ScriptMode::LeftClick,
-            interval: 250,
-            click_count: 10,
-            random_jitter: true,
-            trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
-            trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
-            ..ClickConfig::default()
-        };
-        assert_eq!(
-            job_start_log_line(&clicks),
-            "job started mode=left-click interval_ms=250 count=10 jitter=true schedule=\"2026-12-24 09:30\""
-        );
-    }
-
-    #[test]
-    fn completed_and_stopped_jobs_are_logged_and_notified() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir().join(unique_name("job-log"));
-        let path = root.join("actions.log");
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig {
-                log: true,
-                trigger_date: Some(cpui::Date::new(2026, 12, 24).unwrap()),
-                trigger_time: Some(cpui::Time::new(9, 30).unwrap()),
-                ..ClickConfig::default()
-            },
-            language: Some("en-US".to_owned()),
-        });
-        app.action_log = action_log::ActionLog::new(path.clone());
-
-        app.log_line(&job_start_log_line(&app.config));
-        app.job_logging = true;
-        app.handle_report(JobReport {
-            mode: ScriptMode::LeftClick,
-            completed: 3,
-            cancelled: false,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        assert_eq!(
-            app.notices.front().map(|notice| notice.message.as_str()),
-            Some("Task finished: 3 actions completed.")
-        );
-        assert_eq!(
-            app.notices.front().map(|notice| notice.kind),
-            Some(notification::NotificationKind::Success)
-        );
-
-        app.job_logging = true;
-        app.handle_report(JobReport {
-            mode: ScriptMode::LeftClick,
-            completed: 1,
-            cancelled: true,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        assert_eq!(
-            app.notices.back().map(|notice| notice.message.as_str()),
-            Some("Task stopped after 1 action.")
-        );
-        assert_eq!(
-            app.notices.back().map(|notice| notice.kind),
-            Some(notification::NotificationKind::Info)
-        );
-        assert!(!app.job_logging);
-
-        app.action_log.flush();
-        app.drain_log_results();
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("job started mode=left-click interval_ms="));
-        assert!(text.contains("job finished completed=3"));
-        assert!(text.contains("job stopped completed=1"));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn job_notices_use_wording_that_matches_the_mode() {
-        let _language = crate::i18n::test_support::english();
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-
-        app.handle_report(JobReport {
-            mode: ScriptMode::Custom,
-            completed: 4,
-            cancelled: false,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::Custom,
-            completed: 2,
-            cancelled: true,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::LaunchProgram,
-            completed: 1,
-            cancelled: false,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::LaunchProgram,
-            completed: 0,
-            cancelled: true,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::LaunchProgram,
-            completed: 0,
-            cancelled: true,
-            error: None,
-            hold_pressed: false,
-            launch_pending: true,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::LeftHold,
-            completed: 0,
-            cancelled: true,
-            error: None,
-            hold_pressed: true,
-            launch_pending: false,
-        });
-        app.handle_report(JobReport {
-            mode: ScriptMode::LeftHold,
-            completed: 0,
-            cancelled: true,
-            error: None,
-            hold_pressed: false,
-            launch_pending: false,
-        });
-
-        let messages: Vec<_> = app
-            .notices
-            .iter()
-            .map(|notice| notice.message.as_str())
-            .collect();
-        assert_eq!(
-            messages,
-            [
-                "Custom script finished after 4 steps.",
-                "Custom script stopped after 2 steps.",
-                "Program launched.",
-                "Program launch stopped before starting.",
-                "Stop was requested while Windows was still starting the program; it may still open.",
-                "Long press stopped; the mouse button was released.",
-                "Long press stopped before the mouse button was pressed.",
-            ]
-        );
-        assert_eq!(
-            app.notices
-                .iter()
-                .map(|notice| notice.kind)
-                .collect::<Vec<_>>(),
-            [
-                notification::NotificationKind::Success,
-                notification::NotificationKind::Info,
-                notification::NotificationKind::Success,
-                notification::NotificationKind::Info,
-                notification::NotificationKind::Info,
-                notification::NotificationKind::Info,
-                notification::NotificationKind::Info,
-            ]
-        );
-    }
-
-    #[test]
-    fn repeated_task_result_notices_are_kept_but_errors_are_deduplicated() {
-        let _language = crate::i18n::test_support::english();
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-        app.notify_kind(notification::NotificationKind::Success, "Done");
-        app.notify_kind(notification::NotificationKind::Success, "Done");
-        app.notify_kind(notification::NotificationKind::Info, "Stopped");
-        app.notify_kind(notification::NotificationKind::Info, "Stopped");
-        app.notify("Failed");
-        app.notify("Failed");
-
-        assert_eq!(app.notices.len(), 5);
-        assert_eq!(app.notices[0].kind, notification::NotificationKind::Success);
-        assert_eq!(app.notices[1].kind, notification::NotificationKind::Success);
-        assert_eq!(app.notices[2].kind, notification::NotificationKind::Info);
-        assert_eq!(app.notices[3].kind, notification::NotificationKind::Info);
-        assert_eq!(app.notices[4].kind, notification::NotificationKind::Error);
-    }
-
-    #[test]
-    fn a_stopped_job_with_a_release_error_logs_both_outcomes() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir().join(unique_name("job-stopped-error"));
-        let path = root.join("actions.log");
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-        app.action_log = action_log::ActionLog::new(path.clone());
-        app.job_logging = true;
-        app.handle_report(JobReport {
-            mode: ScriptMode::LeftHold,
-            completed: 0,
-            cancelled: true,
-            error: Some("release failed".to_owned()),
-            hold_pressed: true,
-            launch_pending: false,
-        });
-
-        assert_eq!(
-            app.notices.front().map(|notice| notice.message.as_str()),
-            Some("release failed")
-        );
-        assert_eq!(
-            app.notices.front().map(|notice| notice.kind),
-            Some(notification::NotificationKind::Error)
-        );
-
-        app.action_log.flush();
-        app.drain_log_results();
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("job stopped completed=0 error=\"release failed\""));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn exiting_with_a_running_job_logs_that_it_stopped() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir().join(unique_name("job-exit-log"));
-        let path = root.join("actions.log");
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-        app.action_log = action_log::ActionLog::new(path.clone());
-        app.automation
-            .start(
-                &app.config,
-                cpui::Waker::new(|| {}),
-                Duration::from_secs(3_600),
-            )
-            .unwrap();
-        app.job_logging = true;
-
-        app.finish_active_job();
-        app.action_log.flush();
-        app.drain_log_results();
-
-        assert!(!app.automation.is_active());
-        assert_eq!(
-            app.notices.back().map(|notice| notice.message.as_str()),
-            Some("Task stopped after 0 actions.")
-        );
-        assert_eq!(
-            app.notices.back().map(|notice| notice.kind),
-            Some(notification::NotificationKind::Info)
-        );
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("job stopped completed=0"));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_log_write_failure_is_reported_once() {
-        let _language = crate::i18n::test_support::english();
-        let root = std::env::temp_dir().join(unique_name("bad-log"));
-        let blocking_file = root.join("not-a-directory");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(&blocking_file, "x").unwrap();
-
-        let mut app = AutoMouseClick::new(Settings {
-            config: ClickConfig::default(),
-            language: Some("en-US".to_owned()),
-        });
-        app.action_log = action_log::ActionLog::new(blocking_file.join("actions.log"));
-
-        app.log_line("first line");
-        app.log_line("second line");
-        app.action_log.flush();
-        app.drain_log_results();
-        assert_eq!(
-            app.notices.len(),
-            1,
-            "the same log write failure should only be queued once: {:?}",
-            app.notices
-        );
-        assert!(
-            app.notices
-                .front()
-                .unwrap()
-                .message
-                .starts_with("Could not write the action log")
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

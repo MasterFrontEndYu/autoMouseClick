@@ -58,7 +58,6 @@ pub(crate) struct Notification {
     pub(crate) message: String,
     pub(crate) kind: NotificationKind,
     shown_at: Duration,
-    deadline: Duration,
     closing_at: Option<Duration>,
 }
 
@@ -76,15 +75,18 @@ impl Notification {
             message,
             kind,
             shown_at: now,
-            deadline: now + DISPLAY_DURATION,
             closing_at: None,
         }
     }
 
+    fn deadline(&self) -> Duration {
+        self.shown_at + DISPLAY_DURATION
+    }
+
     fn advance(&mut self, now: Duration) {
-        if self.closing_at.is_none() && now >= self.deadline {
+        if self.closing_at.is_none() && now >= self.deadline() {
             // Start closing exactly at the deadline even if this frame arrives a little late.
-            self.closing_at = Some(self.deadline);
+            self.closing_at = Some(self.deadline());
         }
     }
 
@@ -160,7 +162,7 @@ pub(crate) fn show(
         if notification.closing() || motion.animating {
             ui.request_repaint_after(ANIMATION_FRAME);
         } else {
-            ui.request_repaint_after(notification.deadline.saturating_sub(now));
+            ui.request_repaint_after(notification.deadline().saturating_sub(now));
         }
         return;
     }
@@ -222,53 +224,6 @@ fn draw(
     });
     dismissed
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_notification_enters_and_closes_six_seconds_after_it_was_shown() {
-        let mut notification = Notification::new(
-            "Something failed".to_owned(),
-            NotificationKind::Error,
-            Duration::ZERO,
-        );
-        assert_eq!(notification.deadline, Duration::from_secs(6));
-
-        let start = notification.motion(Duration::ZERO, 20.0);
-        assert_eq!(start.opacity, 0.0);
-        assert_eq!(start.offset, 20.0);
-        assert!(start.animating);
-
-        let entered = notification.motion(ENTER_DURATION, 20.0);
-        assert_eq!(entered.opacity, 1.0);
-        assert_eq!(entered.offset, 0.0);
-        assert!(!entered.animating);
-
-        notification.advance(Duration::from_millis(5_999));
-        assert!(!notification.closing());
-        notification.advance(Duration::from_secs(6));
-        assert!(notification.closing());
-        assert!(!notification.finished(Duration::from_secs(6)));
-        assert!(notification.finished(Duration::from_secs(6) + EXIT_DURATION));
-
-        let leaving = notification.motion(Duration::from_secs(6) + EXIT_DURATION / 2, 20.0);
-        assert!(leaving.offset > 0.0 && leaving.offset < 20.0);
-        assert!(leaving.opacity > 0.0 && leaving.opacity < 1.0);
-    }
-
-    #[test]
-    fn closing_by_hand_uses_the_same_short_exit_animation() {
-        let mut notification = Notification::new(
-            "Dismiss me".to_owned(),
-            NotificationKind::Error,
-            Duration::ZERO,
-        );
-        let clicked_at = Duration::from_secs(1);
-        notification.closing_at = Some(clicked_at);
-        assert!(notification.closing());
-        assert!(!notification.finished(clicked_at + EXIT_DURATION / 2));
-        assert!(notification.finished(clicked_at + EXIT_DURATION));
-    }
-}
+#[path = "notification_tests.rs"]
+mod tests;

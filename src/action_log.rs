@@ -187,15 +187,21 @@ enum Command {
     Flush(Sender<()>),
 }
 
+/// The background writer owned by [`ActionLog`]. A spawn failure is a terminal writer state
+/// instead of a separate option next to the command channel.
+enum Writer {
+    Running(mpsc::SyncSender<Command>),
+    Failed(String),
+}
+
 /// Background writer owned by the interface. Log lines are queued in order on the UI thread;
 /// the worker writes them and reports each outcome back so the UI can show a write failure.
 pub struct ActionLog {
     path: PathBuf,
-    commands: Option<mpsc::SyncSender<Command>>,
+    writer: Writer,
     results: Receiver<Result<(), String>>,
     waker: Arc<Mutex<Option<Waker>>>,
     worker: Option<JoinHandle<()>>,
-    spawn_error: Option<String>,
 }
 
 impl ActionLog {
@@ -229,23 +235,16 @@ impl ActionLog {
                 }
             });
 
-        match spawned {
-            Ok(worker) => Self {
-                path,
-                commands: Some(command_sender),
-                results,
-                waker,
-                worker: Some(worker),
-                spawn_error: None,
-            },
-            Err(error) => Self {
-                path,
-                commands: None,
-                results,
-                waker,
-                worker: None,
-                spawn_error: Some(error.to_string()),
-            },
+        let (writer, worker) = match spawned {
+            Ok(worker) => (Writer::Running(command_sender), Some(worker)),
+            Err(error) => (Writer::Failed(error.to_string()), None),
+        };
+        Self {
+            path,
+            writer,
+            results,
+            waker,
+            worker,
         }
     }
 
@@ -263,11 +262,9 @@ impl ActionLog {
     /// Queues one line in order. An error here means the writer could not even accept the line;
     /// write failures for accepted lines arrive through [`Self::take_results`].
     pub fn append(&self, message: impl Into<String>) -> Result<(), String> {
-        if let Some(error) = &self.spawn_error {
-            return Err(error.clone());
-        }
-        let Some(commands) = &self.commands else {
-            return Err(t!("error-log-writer-unavailable").to_string());
+        let commands = match &self.writer {
+            Writer::Running(commands) => commands,
+            Writer::Failed(error) => return Err(error.clone()),
         };
         let line = format!("{} {}\n", timestamp(), message.into());
         match commands.try_send(Command::Line(line)) {
@@ -288,7 +285,7 @@ impl ActionLog {
     /// and deterministic shutdown; dropping the writer also drains its queue.
     #[cfg(test)]
     pub fn flush(&self) {
-        let Some(commands) = &self.commands else {
+        let Writer::Running(commands) = &self.writer else {
             return;
         };
         let (done_sender, done) = mpsc::channel();
@@ -303,7 +300,8 @@ impl Drop for ActionLog {
         // Dropping the sender closes the queue; the worker drains every line already queued
         // before exiting. Waiting is bounded so a stalled disk or locked file cannot keep the
         // UI thread from exiting.
-        self.commands.take();
+        let writer = std::mem::replace(&mut self.writer, Writer::Failed(String::new()));
+        drop(writer);
         if let Some(worker) = self.worker.take()
             && !crate::threading::join_with_timeout(worker, SHUTDOWN_TIMEOUT)
         {
@@ -334,193 +332,6 @@ fn format_timestamp(now: LocalNow) -> String {
         now.year, now.month, now.day, now.hour, now.minute, now.second, now.millis
     )
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn unique_path(label: &str) -> PathBuf {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir()
-            .join(format!(
-                "autoMouseClick-{label}-{}-{elapsed}",
-                std::process::id()
-            ))
-            .join("actions.log")
-    }
-
-    #[test]
-    fn timestamps_include_date_time_and_milliseconds() {
-        let now = LocalNow {
-            year: 2026,
-            month: 12,
-            day: 24,
-            hour: 9,
-            minute: 5,
-            second: 7,
-            millis: 42,
-        };
-        assert_eq!(format_timestamp(now), "2026-12-24 09:05:07.042");
-    }
-
-    #[test]
-    fn quoting_keeps_a_value_on_one_line() {
-        assert_eq!(
-            quote("C:\\Program Files\\app.exe"),
-            r#""C:\\Program Files\\app.exe""#
-        );
-        assert_eq!(
-            quote("line one\nline \"two\""),
-            r#""line one\nline \"two\"""#
-        );
-    }
-
-    #[test]
-    fn lines_are_appended_to_a_created_directory() {
-        let path = unique_path("action-log");
-        append_line(&path, "job started mode=left-click").unwrap();
-        append_line(&path, "job finished completed=3").unwrap();
-
-        let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(" job started mode=left-click"));
-        assert!(lines[1].ends_with(" job finished completed=3"));
-        assert!(lines.iter().all(|line| line.len() > 24));
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn the_log_rotates_to_one_backup_before_exceeding_the_limit() {
-        let path = unique_path("action-log-rotate");
-        let message = "job finished completed=1234567890";
-        // One timestamped line is 58 bytes, so the first line fits and the second rotates.
-        let limit = 70;
-        append_line_with_limit(&path, message, limit).unwrap();
-        append_line_with_limit(&path, message, limit).unwrap();
-
-        let backup = backup_path(&path);
-        let current = fs::read_to_string(&path).unwrap();
-        let previous = fs::read_to_string(&backup).unwrap();
-        assert_eq!(current.lines().count(), 1);
-        assert_eq!(previous.lines().count(), 1);
-        assert!(current.trim_end().ends_with(message));
-        assert!(previous.trim_end().ends_with(message));
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn queued_lines_are_written_in_order_by_the_background_writer() {
-        let path = unique_path("action-log-async");
-        let log = ActionLog::new(path.clone());
-        log.append("job started mode=left-click").unwrap();
-        log.append("job finished completed=3").unwrap();
-        log.flush();
-
-        let results = log.take_results();
-        assert_eq!(results.len(), 2);
-        assert!(results.iter().all(Result::is_ok));
-
-        let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(" job started mode=left-click"));
-        assert!(lines[1].ends_with(" job finished completed=3"));
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn dropping_the_writer_drains_queued_lines_before_returning() {
-        let path = unique_path("action-log-drop");
-        {
-            let log = ActionLog::new(path.clone());
-            log.append("job started mode=left-click").unwrap();
-            log.append("job stopped completed=1").unwrap();
-        }
-
-        let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(" job started mode=left-click"));
-        assert!(lines[1].ends_with(" job stopped completed=1"));
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn a_full_queue_is_rejected_without_blocking_the_caller() {
-        let _language = crate::i18n::test_support::english();
-        let path = unique_path("action-log-full");
-        let (command_sender, _commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
-        let (_result_sender, results) = mpsc::channel();
-        let log = ActionLog {
-            path,
-            commands: Some(command_sender),
-            results,
-            waker: Arc::new(Mutex::new(None)),
-            worker: None,
-            spawn_error: None,
-        };
-        for index in 0..QUEUE_CAPACITY {
-            log.append(format!("line {index}")).unwrap();
-        }
-
-        assert_eq!(
-            log.append("overflow").unwrap_err(),
-            "The action log queue is full."
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_queued_line_keeps_the_timestamp_from_when_it_was_queued() {
-        let path = unique_path("action-log-queued-time");
-        let log = ActionLog::new(path.clone());
-        let before = timestamp();
-        log.append("job started mode=left-click").unwrap();
-        // Give a writer that stamps lines late plenty of time to fall behind the event.
-        std::thread::sleep(Duration::from_millis(80));
-        log.flush();
-        let after = timestamp();
-
-        let text = fs::read_to_string(&path).unwrap();
-        let line = text.lines().next().unwrap();
-        let stamped = &line[..23];
-        assert!(
-            stamped >= before.as_str() && stamped < after.as_str(),
-            "the line should carry the enqueue time ({before}..{after}), got {stamped}"
-        );
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn appending_waits_for_the_shared_action_log_lock() {
-        let path = unique_path("action-log-lock");
-        let lock = lock_log().unwrap();
-        let (done_sender, done) = mpsc::channel();
-        let worker_path = path.clone();
-        let worker = thread::spawn(move || {
-            append_line(&worker_path, "job started mode=left-click").unwrap();
-            let _ = done_sender.send(());
-        });
-
-        assert!(
-            done.recv_timeout(Duration::from_millis(80)).is_err(),
-            "an append from another thread must wait while the log lock is held"
-        );
-        drop(lock);
-        done.recv_timeout(Duration::from_secs(2))
-            .expect("the append should proceed once the lock is released");
-        worker.join().unwrap();
-
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-}
+#[path = "action_log_tests.rs"]
+mod tests;

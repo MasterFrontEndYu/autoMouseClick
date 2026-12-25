@@ -1,7 +1,7 @@
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
-use crate::config::{ClickConfig, HOTKEYS, Hotkey, SCRIPT_MODES, ScriptMode, TargetField};
+use crate::config::{ClickConfig, Hotkey, PRESET_HOTKEYS, SCRIPT_MODES, ScriptMode, TargetField};
 use crate::hotkey_record::{HotkeyRecorder, RecordEvent, RecorderHint};
 
 /// Horizontal gap between controls in a row.
@@ -54,43 +54,8 @@ impl ConfigPanel {
         let mut start_clicked = false;
         let mut notice = None;
 
-        // Losing focus (Alt+Tab, another app, etc.) cancels recording and restores the previous
-        // hotkey instead of continuing to capture global key presses in the background.
-        if recorder.is_recording()
-            && !ui.window_focused()
-            && let Some(previous) = recorder.cancel()
-        {
-            config.hotkey = previous;
-        }
-
-        // Finish a recording before drawing, so the select and Start button show the captured
-        // combination (or the restored previous choice) in this same frame. Recording starts
-        // later in the frame when the user picks Custom, so that click itself is not captured.
-        if recorder.is_recording() {
-            match recorder.handle_input(ui.input()) {
-                RecordEvent::Cancelled(previous) => config.hotkey = previous,
-                RecordEvent::Interrupted(previous, error) => {
-                    config.hotkey = previous;
-                    notice = Some(error);
-                }
-                RecordEvent::Recorded(combo) => config.hotkey = Hotkey::Custom(combo),
-                _ => {}
-            }
-        }
-
-        // Consume file-dialog results on the frame the system dialog closes.
-        if let Some(path) = ui
-            .file_dialog_result("program-path-dialog")
-            .and_then(|paths| paths.first())
-        {
-            config.program_path = path.display().to_string();
-        }
-        if let Some(path) = ui
-            .file_dialog_result("script-file-dialog")
-            .and_then(|paths| paths.first())
-        {
-            config.script_file = path.display().to_string();
-        }
+        handle_recorder(ui, config, recorder, &mut notice);
+        handle_file_dialogs(ui, config);
 
         ui.container(
             Style::column()
@@ -102,194 +67,264 @@ impl ConfigPanel {
                 .bg(theme.background),
         )
         .children(|ui| {
-            let target_field = config.target_field();
-            let target_label_key = config.target_label_key();
-            let custom_script = config.script_mode == ScriptMode::Custom;
-            let uses_timing = config.uses_timing();
-            let script_modes: Vec<_> = SCRIPT_MODES
-                .into_iter()
-                .map(|mode| (mode, t!(mode.label_key())))
-                .collect();
-            let mut hotkey_options: Vec<(Hotkey, String)> = HOTKEYS
-                .into_iter()
-                .map(|hotkey| (hotkey, hotkey.label().to_owned()))
-                .collect();
-            if let Hotkey::Custom(combo) = config.hotkey {
-                hotkey_options.push((config.hotkey, combo.to_string()));
-            }
-            hotkey_options.push((Hotkey::RecordCustom, t!("hotkey-custom").to_string()));
-
-            ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
-                .children(|ui| {
-                    // 1. Interval + script mode (the select has no separate label).
-                    form_row(ui, t!("interval"), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .gap(COLUMN_GAP)
-                            .items_center()
-                            .children(|ui| {
-                                ui.number_input(&mut config.interval, 1..=3_600_000)
-                                    .small()
-                                    .no_steppers()
-                                    .w(FIRST_COLUMN_WIDTH)
-                                    .aria_label(t!("interval"))
-                                    // Custom scripts carry their own timing; holds and program
-                                    // launches do not repeat at all.
-                                    .disabled(!uses_timing);
-                                ui.select(&mut config.script_mode, &script_modes)
-                                    .small()
-                                    .w(SECOND_COLUMN_WIDTH);
-                            });
-                    });
-
-                    // 2. Trigger date and time. The date opens CPUI's calendar in its own popup
-                    // window so it can extend below the compact main window; time stays CPUI's
-                    // 12-hour time_input.
-                    form_row(ui, t!("trigger"), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .gap(COLUMN_GAP)
-                            .items_center()
-                            .children(|ui| {
-                                let date_label = config.trigger_date.map_or_else(
-                                    || t!("pick-date").to_string(),
-                                    |date| date.to_string(),
-                                );
-                                let date_button = field_button(
-                                    ui,
-                                    &date_label,
-                                    IconName::Calendar,
-                                    None,
-                                    FIRST_COLUMN_WIDTH,
-                                );
-                                if date_button.clicked() {
-                                    calendar_popup::open(ui, date_button.rect());
-                                }
-                                ui.time_input(&mut config.trigger_time)
-                                    .small()
-                                    .w(TIME_FIELD_WIDTH)
-                                    .aria_label(t!("trigger"));
-                            });
-                    });
-
-                    // 3. Count, or a path picker for the modes that need a file.
-                    form_row(ui, t!(target_label_key), |ui| match target_field {
-                        TargetField::Count => {
-                            ui.number_input(&mut config.click_count, 1..=1_000_000)
-                                .small()
-                                .no_steppers()
-                                .w_fill()
-                                .aria_label(t!(target_label_key));
-                        }
-                        TargetField::HoldInfo => {
-                            ui.row()
-                                .w_fill()
-                                .h(theme.control_height_sm)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.text(t!("hold-until-stopped"))
-                                        .text_size(theme.font_size_sm)
-                                        .text_color(theme.muted_foreground)
-                                        .truncate();
-                                });
-                        }
-                        TargetField::ProgramPath => {
-                            file_picker(ui, &config.program_path, &PROGRAM_FILE)
-                        }
-                        TargetField::ScriptFile => {
-                            file_picker(ui, &config.script_file, &SCRIPT_FILE)
-                        }
-                    });
-
-                    // 4. Hotkey + start button. The label follows the select immediately.
-                    form_row(ui, t!("hotkey"), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .gap(COLUMN_GAP)
-                            .items_center()
-                            .children(|ui| {
-                                let hotkey_before = config.hotkey;
-                                let hotkey_changed = ui
-                                    .select(&mut config.hotkey, &hotkey_options)
-                                    .small()
-                                    .w(FIRST_COLUMN_WIDTH)
-                                    .aria_label(t!("hotkey"))
-                                    .disabled(recorder.is_recording())
-                                    .changed();
-                                if hotkey_changed
-                                    && config.hotkey == Hotkey::RecordCustom
-                                    && let Err(error) =
-                                        recorder.start_with_capture(hotkey_before, ui.waker())
-                                {
-                                    config.hotkey = hotkey_before;
-                                    notice = Some(error);
-                                }
-
-                                let recording = recorder.is_recording();
-                                let label = if recording {
-                                    t!("hotkey-recording-button").to_string()
-                                } else if running {
-                                    config.stop_button_label_when(!hotkey_unavailable)
-                                } else {
-                                    config.start_button_label_when(!hotkey_unavailable)
-                                };
-                                start_clicked = ui
-                                    .button(label)
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Play)
-                                    .w(SECOND_COLUMN_WIDTH)
-                                    .disabled(recording)
-                                    .clicked();
-                            });
-                    });
-                });
-
-            // The footer holds one line, as before: the recording hint while a combination is
-            // being captured, otherwise the custom-script timing hint or the two checkboxes.
-            // Errors and persistent warnings are bottom notifications and take no form space.
-            if recorder.is_recording() {
-                let (hint_key, hint_color) = match recorder.hint() {
-                    RecorderHint::NeedsModifier => ("hotkey-needs-modifier", theme.warning),
-                    RecorderHint::UnsupportedKey => ("hotkey-unsupported", theme.danger),
-                    RecorderHint::None => ("hotkey-recording", theme.muted_foreground),
-                };
-                ui.container(Style::row().w_fill().items_center())
-                    .children(|ui| {
-                        ui.text(t!(hint_key))
-                            .text_size(theme.font_size_sm)
-                            .text_color(hint_color)
-                            .truncate();
-                    });
-            } else if custom_script {
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.container(Style::row().w_fill().items_center())
-                        .children(|ui| {
-                            ui.text(t!("script-timing-hint"))
-                                .text_size(theme.font_size_sm)
-                                .text_color(theme.muted_foreground)
-                                .truncate();
-                        });
-                    // Logging applies to custom scripts too; only the timing controls above
-                    // are inapplicable, so the log switch must stay reachable in this mode.
-                    ui.checkbox(&mut config.log, t!("log-actions"));
-                });
-            } else {
-                ui.row().gap(18).items_center().children(|ui| {
-                    ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
-                        .children(|ui| {
-                            ui.checkbox(&mut config.random_jitter, t!("random-jitter"))
-                                // Jitter only affects repeated built-in actions.
-                                .disabled(!uses_timing);
-                        });
-                    ui.checkbox(&mut config.log, t!("log-actions"));
-                });
-            }
+            start_clicked = show_form(
+                ui,
+                config,
+                recorder,
+                running,
+                hotkey_unavailable,
+                &mut notice,
+            );
+            show_footer(ui, config, recorder);
         });
         PanelResponse {
             start_clicked,
             notice,
         }
+    }
+}
+
+/// Cancels or consumes an active hotkey recording before the form is drawn.
+fn handle_recorder(
+    ui: &mut Ui<'_>,
+    config: &mut ClickConfig,
+    recorder: &mut HotkeyRecorder,
+    notice: &mut Option<String>,
+) {
+    // Losing focus (Alt+Tab, another app, etc.) cancels recording and restores the previous
+    // hotkey instead of continuing to capture global key presses in the background.
+    if recorder.is_recording()
+        && !ui.window_focused()
+        && let Some(previous) = recorder.cancel()
+    {
+        config.hotkey = previous;
+    }
+
+    // Finish a recording before drawing, so the select and Start button show the captured
+    // combination (or the restored previous choice) in this same frame. Recording starts
+    // later in the frame when the user picks Custom, so that click itself is not captured.
+    if recorder.is_recording() {
+        match recorder.handle_input(ui.input()) {
+            RecordEvent::Cancelled(previous) => config.hotkey = previous,
+            RecordEvent::Interrupted(previous, error) => {
+                config.hotkey = previous;
+                *notice = Some(error);
+            }
+            RecordEvent::Recorded(combo) => config.hotkey = Hotkey::Custom(combo),
+            _ => {}
+        }
+    }
+}
+
+/// Consumes file-dialog results on the frame the system dialog closes.
+fn handle_file_dialogs(ui: &mut Ui<'_>, config: &mut ClickConfig) {
+    if let Some(path) = ui
+        .file_dialog_result("program-path-dialog")
+        .and_then(|paths| paths.first())
+    {
+        config.program_path = path.display().to_string();
+    }
+    if let Some(path) = ui
+        .file_dialog_result("script-file-dialog")
+        .and_then(|paths| paths.first())
+    {
+        config.script_file = path.display().to_string();
+    }
+}
+
+/// Draws the four form rows and returns whether the Start/Stop button was clicked.
+fn show_form(
+    ui: &mut Ui<'_>,
+    config: &mut ClickConfig,
+    recorder: &mut HotkeyRecorder,
+    running: bool,
+    hotkey_unavailable: bool,
+    notice: &mut Option<String>,
+) -> bool {
+    let theme = ui.theme();
+    let target_field = config.target_field();
+    let target_label_key = config.target_label_key();
+    let uses_timing = config.uses_timing();
+    let script_modes: Vec<_> = SCRIPT_MODES
+        .into_iter()
+        .map(|mode| (mode, t!(mode.label_key())))
+        .collect();
+    let mut hotkey_options: Vec<(Hotkey, String)> = PRESET_HOTKEYS
+        .into_iter()
+        .map(|(hotkey, label, _)| (hotkey, label.to_owned()))
+        .collect();
+    if let Hotkey::Custom(combo) = config.hotkey {
+        hotkey_options.push((config.hotkey, combo.to_string()));
+    }
+    hotkey_options.push((Hotkey::RecordCustom, t!("hotkey-custom").to_string()));
+    let mut start_clicked = false;
+
+    ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
+        .children(|ui| {
+            // 1. Interval + script mode (the select has no separate label).
+            form_row(ui, t!("interval"), |ui| {
+                ui.row()
+                    .w_fill()
+                    .gap(COLUMN_GAP)
+                    .items_center()
+                    .children(|ui| {
+                        ui.number_input(&mut config.interval, 1..=3_600_000)
+                            .small()
+                            .no_steppers()
+                            .w(FIRST_COLUMN_WIDTH)
+                            .aria_label(t!("interval"))
+                            // Custom scripts carry their own timing; holds and program
+                            // launches do not repeat at all.
+                            .disabled(!uses_timing);
+                        ui.select(&mut config.script_mode, &script_modes)
+                            .small()
+                            .w(SECOND_COLUMN_WIDTH);
+                    });
+            });
+
+            // 2. Trigger date and time. The date opens CPUI's calendar in its own popup
+            // window so it can extend below the compact main window; time stays CPUI's
+            // 12-hour time_input.
+            form_row(ui, t!("trigger"), |ui| {
+                ui.row()
+                    .w_fill()
+                    .gap(COLUMN_GAP)
+                    .items_center()
+                    .children(|ui| {
+                        let date_label = config
+                            .trigger_date
+                            .map_or_else(|| t!("pick-date").to_string(), |date| date.to_string());
+                        let date_button = field_button(
+                            ui,
+                            &date_label,
+                            IconName::Calendar,
+                            None,
+                            FIRST_COLUMN_WIDTH,
+                        );
+                        if date_button.clicked() {
+                            calendar_popup::open(ui, date_button.rect());
+                        }
+                        ui.time_input(&mut config.trigger_time)
+                            .small()
+                            .w(TIME_FIELD_WIDTH)
+                            .aria_label(t!("trigger"));
+                    });
+            });
+
+            // 3. Count, or a path picker for the modes that need a file.
+            form_row(ui, t!(target_label_key), |ui| match target_field {
+                TargetField::Count => {
+                    ui.number_input(&mut config.click_count, 1..=1_000_000)
+                        .small()
+                        .no_steppers()
+                        .w_fill()
+                        .aria_label(t!(target_label_key));
+                }
+                TargetField::HoldInfo => {
+                    ui.row()
+                        .w_fill()
+                        .h(theme.control_height_sm)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(t!("hold-until-stopped"))
+                                .text_size(theme.font_size_sm)
+                                .text_color(theme.muted_foreground)
+                                .truncate();
+                        });
+                }
+                TargetField::ProgramPath => file_picker(ui, &config.program_path, &PROGRAM_FILE),
+                TargetField::ScriptFile => file_picker(ui, &config.script_file, &SCRIPT_FILE),
+            });
+
+            // 4. Hotkey + start button. The label follows the select immediately.
+            form_row(ui, t!("hotkey"), |ui| {
+                ui.row()
+                    .w_fill()
+                    .gap(COLUMN_GAP)
+                    .items_center()
+                    .children(|ui| {
+                        let hotkey_before = config.hotkey;
+                        let hotkey_changed = ui
+                            .select(&mut config.hotkey, &hotkey_options)
+                            .small()
+                            .w(FIRST_COLUMN_WIDTH)
+                            .aria_label(t!("hotkey"))
+                            .disabled(recorder.is_recording())
+                            .changed();
+                        if hotkey_changed
+                            && config.hotkey == Hotkey::RecordCustom
+                            && let Err(error) =
+                                recorder.start_with_capture(hotkey_before, ui.waker())
+                        {
+                            config.hotkey = hotkey_before;
+                            *notice = Some(error);
+                        }
+
+                        let recording = recorder.is_recording();
+                        let label = if recording {
+                            t!("hotkey-recording-button").to_string()
+                        } else if running {
+                            config.stop_button_label_when(!hotkey_unavailable)
+                        } else {
+                            config.start_button_label_when(!hotkey_unavailable)
+                        };
+                        start_clicked = ui
+                            .button(label)
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .w(SECOND_COLUMN_WIDTH)
+                            .disabled(recording)
+                            .clicked();
+                    });
+            });
+        });
+    start_clicked
+}
+
+/// The footer holds one line: the recording hint while a combination is being captured,
+/// otherwise the custom-script timing hint or the two checkboxes. Errors and persistent
+/// warnings are bottom notifications and take no form space.
+fn show_footer(ui: &mut Ui<'_>, config: &mut ClickConfig, recorder: &HotkeyRecorder) {
+    let theme = ui.theme();
+    let custom_script = config.script_mode == ScriptMode::Custom;
+    let uses_timing = config.uses_timing();
+    if recorder.is_recording() {
+        let (hint_key, hint_color) = match recorder.hint() {
+            RecorderHint::NeedsModifier => ("hotkey-needs-modifier", theme.warning),
+            RecorderHint::UnsupportedKey => ("hotkey-unsupported", theme.danger),
+            RecorderHint::None => ("hotkey-recording", theme.muted_foreground),
+        };
+        ui.container(Style::row().w_fill().items_center())
+            .children(|ui| {
+                ui.text(t!(hint_key))
+                    .text_size(theme.font_size_sm)
+                    .text_color(hint_color)
+                    .truncate();
+            });
+    } else if custom_script {
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.container(Style::row().w_fill().items_center())
+                .children(|ui| {
+                    ui.text(t!("script-timing-hint"))
+                        .text_size(theme.font_size_sm)
+                        .text_color(theme.muted_foreground)
+                        .truncate();
+                });
+            // Logging applies to custom scripts too; only the timing controls above
+            // are inapplicable, so the log switch must stay reachable in this mode.
+            ui.checkbox(&mut config.log, t!("log-actions"));
+        });
+    } else {
+        ui.row().gap(18).items_center().children(|ui| {
+            ui.container(Style::row().w(RANDOM_JITTER_WIDTH).items_center())
+                .children(|ui| {
+                    ui.checkbox(&mut config.random_jitter, t!("random-jitter"))
+                        // Jitter only affects repeated built-in actions.
+                        .disabled(!uses_timing);
+                });
+            ui.checkbox(&mut config.log, t!("log-actions"));
+        });
     }
 }
 

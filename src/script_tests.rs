@@ -1,0 +1,249 @@
+use super::*;
+use crate::test_support::TempDir;
+
+#[test]
+fn parses_the_whole_command_set_and_nested_repeats() {
+    let source = concat!(
+        "\u{feff}# a comment on its own line\r\n",
+        "move -10 20   # trailing comments are allowed\r\n",
+        "left_click\r\n",
+        "right_click\r\n",
+        "delay 150\r\n",
+        "scroll_up 2\r\n",
+        "scroll_down 3\r\n",
+        "left_down\r\n",
+        "left_up\r\n",
+        "right_down\r\n",
+        "right_up\r\n",
+        "REPEAT 2\r\n",
+        "  left_click\r\n",
+        "  repeat 3\r\n",
+        "    delay 5\r\n",
+        "  end\r\n",
+        "end\r\n",
+    );
+
+    let script = Script::parse(source).expect("script should parse");
+    assert_eq!(
+        script.steps(),
+        &[
+            Step::MoveTo { x: -10, y: 20 },
+            Step::Click(MouseButton::Left),
+            Step::Click(MouseButton::Right),
+            Step::Delay(Duration::from_millis(150)),
+            Step::Scroll {
+                up: true,
+                notches: 2,
+            },
+            Step::Scroll {
+                up: false,
+                notches: 3,
+            },
+            Step::Press(MouseButton::Left),
+            Step::Release(MouseButton::Left),
+            Step::Press(MouseButton::Right),
+            Step::Release(MouseButton::Right),
+            Step::Repeat {
+                times: 2,
+                body: vec![
+                    Step::Click(MouseButton::Left),
+                    Step::Repeat {
+                        times: 3,
+                        body: vec![Step::Delay(Duration::from_millis(5))],
+                    },
+                ],
+            },
+        ]
+    );
+}
+
+#[test]
+fn blank_and_comment_only_scripts_are_rejected() {
+    let _language = crate::i18n::test_support::english();
+    assert_eq!(
+        Script::parse(" \n# only a comment\n\r\n").unwrap_err(),
+        "the script has no commands"
+    );
+    assert_eq!(Script::parse("").unwrap_err(), "the script has no commands");
+}
+
+#[test]
+fn errors_name_the_offending_line() {
+    let _language = crate::i18n::test_support::english();
+    assert_eq!(
+        Script::parse("left_click\njump 5").unwrap_err(),
+        "line 2: unknown command \"jump\" (expected delay, move, left_click, right_click, \
+             left_down, left_up, right_down, right_up, scroll_up, scroll_down, repeat or end)"
+    );
+    assert_eq!(
+        Script::parse("delay nope").unwrap_err(),
+        "line 1: invalid delay \"nope\""
+    );
+    assert_eq!(
+        Script::parse("move 10").unwrap_err(),
+        "line 1: move expects 2 arguments, got 1"
+    );
+    assert_eq!(
+        Script::parse("left_click now").unwrap_err(),
+        "line 1: left_click expects 0 arguments, got 1"
+    );
+    assert_eq!(
+        Script::parse("scroll_up 0").unwrap_err(),
+        "line 1: scroll_up needs at least one wheel notch"
+    );
+    assert_eq!(
+        Script::parse("scroll_down 999999999").unwrap_err(),
+        "line 1: scroll amount is too large"
+    );
+}
+
+#[test]
+fn repeat_blocks_must_be_well_formed() {
+    let _language = crate::i18n::test_support::english();
+    assert_eq!(
+        Script::parse("repeat 2\nleft_click").unwrap_err(),
+        "line 1: repeat is missing its matching end"
+    );
+    assert_eq!(
+        Script::parse("left_click\nend").unwrap_err(),
+        "line 2: end has no matching repeat"
+    );
+    assert_eq!(
+        Script::parse("repeat 2\nend").unwrap_err(),
+        "line 1: repeat has an empty body; put at least one command before end"
+    );
+    assert_eq!(
+        Script::parse("repeat 0\nleft_click\nend").unwrap_err(),
+        "line 1: repeat count must be at least 1"
+    );
+    assert_eq!(
+        Script::parse("repeat 1000001\nleft_click\nend").unwrap_err(),
+        "line 1: repeat count must not exceed 1000000"
+    );
+}
+
+#[test]
+fn nesting_depth_is_limited() {
+    let _language = crate::i18n::test_support::english();
+    let mut source = String::new();
+    for _ in 0..=MAX_REPEAT_DEPTH {
+        source.push_str("repeat 1\n");
+    }
+    source.push_str("left_click\n");
+    for _ in 0..=MAX_REPEAT_DEPTH {
+        source.push_str("end\n");
+    }
+
+    assert_eq!(
+        Script::parse(&source).unwrap_err(),
+        format!(
+            "line {}: repeat blocks are nested too deeply (maximum {MAX_REPEAT_DEPTH})",
+            MAX_REPEAT_DEPTH + 1
+        )
+    );
+}
+
+#[test]
+fn command_names_are_case_insensitive() {
+    let script = Script::parse("LEFT_CLICK\nDelay 20\nScroll_Up 1").unwrap();
+    assert_eq!(
+        script.steps(),
+        &[
+            Step::Click(MouseButton::Left),
+            Step::Delay(Duration::from_millis(20)),
+            Step::Scroll {
+                up: true,
+                notches: 1,
+            },
+        ]
+    );
+}
+
+#[test]
+fn button_state_errors_are_rejected_before_execution() {
+    let _language = crate::i18n::test_support::english();
+    for (source, expected) in [
+        (
+            "left_down\nleft_down",
+            "line 2: left_down cannot run while the left button is already held.",
+        ),
+        (
+            "left_down\nleft_click",
+            "line 2: left_click cannot run while the left button is held. Release it with left_up first.",
+        ),
+        ("left_up", "line 1: left_up has no matching left_down."),
+        (
+            "left_down\nright_down",
+            "line 1: The script ended with a mouse button still held. Add the matching left_up or right_up.",
+        ),
+        (
+            "repeat 1000000\n  left_down\nend",
+            "line 2: left_down cannot run while the left button is already held.",
+        ),
+        (
+            "repeat 5\n  left_down\n  left_up\nend\nleft_up",
+            "line 5: left_up has no matching left_down.",
+        ),
+        (
+            "repeat 2\n  left_down\n  left_click\nend",
+            "line 3: left_click cannot run while the left button is held. Release it with left_up first.",
+        ),
+        (
+            "left_down\nright_down\nright_up",
+            "line 1: The script ended with a mouse button still held. Add the matching left_up or right_up.",
+        ),
+    ] {
+        let script = Script::parse(source).expect("syntax should still parse");
+        assert_eq!(
+            script.validate_button_state().unwrap_err(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn button_state_validation_accepts_matched_and_nested_repeats() {
+    let _language = crate::i18n::test_support::english();
+    for source in [
+        "left_down\nleft_up",
+        "left_down\nright_down\nright_up\nleft_up",
+        "repeat 1000000\n  delay 0\nend",
+        "repeat 3\n  left_down\n  repeat 2\n    right_down\n    right_up\n  end\n  left_up\nend",
+        "repeat 5\n  right_click\nend\nright_down\nright_up",
+    ] {
+        let script = Script::parse(source).expect("syntax should parse");
+        assert!(script.validate_button_state().is_ok(), "{source}");
+    }
+}
+
+#[test]
+fn bundled_example_scripts_parse() {
+    assert!(Script::parse(include_str!("../scripts/click-and-scroll.msck")).is_ok());
+    assert!(Script::parse(include_str!("../scripts/drag.msck")).is_ok());
+}
+
+#[test]
+fn load_reports_missing_files_in_readable_language() {
+    let _language = crate::i18n::test_support::english();
+    let dir = TempDir::new("script-missing");
+    let path = dir.join("does-not-exist.msck");
+    let error = Script::load(path.to_str().unwrap()).unwrap_err();
+    assert!(error.starts_with("Could not open script"), "{error}");
+}
+
+#[test]
+fn load_reads_utf8_files_and_prefixes_parse_errors_with_the_path() {
+    let _language = crate::i18n::test_support::english();
+    let dir = TempDir::new("script-load");
+    let valid = dir.join("valid.msck");
+    fs::write(&valid, "left_click\n").unwrap();
+    let parsed = Script::load(valid.to_str().unwrap()).unwrap();
+    assert_eq!(parsed.steps(), &[Step::Click(MouseButton::Left)]);
+
+    let invalid = dir.join("invalid.msck");
+    fs::write(&invalid, "left_click\nfly away\n").unwrap();
+    let error = Script::load(invalid.to_str().unwrap()).unwrap_err();
+    assert!(error.starts_with("Script \""), "{error}");
+    assert!(error.contains("line 2: unknown command"), "{error}");
+}
