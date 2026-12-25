@@ -9,8 +9,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,19 +28,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Where the action log lives: next to `settings.ini` in the application data directory.
 pub fn file_path() -> PathBuf {
     crate::config::Settings::file_path().with_file_name("actions.log")
-}
-
-/// Appends one timestamped line, creating the log directory when needed. Rotates the current
-/// file to `<path>.1` when adding the line would exceed [`MAX_LOG_BYTES`].
-#[cfg(test)]
-pub fn append_line(path: &Path, message: &str) -> io::Result<()> {
-    append_line_with_limit(path, message, MAX_LOG_BYTES)
-}
-
-#[cfg(test)]
-fn append_line_with_limit(path: &Path, message: &str, limit: u64) -> io::Result<()> {
-    let line = format!("{} {message}\n", timestamp());
-    append_preformatted_with_limit(path, &line, limit)
 }
 
 /// Appends a line whose timestamp was taken when the event happened (when the UI queued it),
@@ -180,17 +165,10 @@ pub fn quote(value: &str) -> String {
     quoted
 }
 
-#[derive(Debug)]
-enum Command {
-    Line(String),
-    #[cfg(test)]
-    Flush(Sender<()>),
-}
-
 /// The background writer owned by [`ActionLog`]. A spawn failure is a terminal writer state
 /// instead of a separate option next to the command channel.
 enum Writer {
-    Running(mpsc::SyncSender<Command>),
+    Running(mpsc::SyncSender<String>),
     Failed(String),
 }
 
@@ -206,7 +184,7 @@ pub struct ActionLog {
 
 impl ActionLog {
     pub fn new(path: PathBuf) -> Self {
-        let (command_sender, commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        let (command_sender, commands) = mpsc::sync_channel::<String>(QUEUE_CAPACITY);
         let (result_sender, results) = mpsc::channel();
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let worker_path = path.clone();
@@ -215,22 +193,14 @@ impl ActionLog {
         let spawned = thread::Builder::new()
             .name("auto-mouse-action-log".to_owned())
             .spawn(move || {
-                while let Ok(command) = commands.recv() {
-                    match command {
-                        Command::Line(line) => {
-                            let result = append_preformatted(&worker_path, &line)
-                                .map_err(|error| error.to_string());
-                            let _ = result_sender.send(result);
-                            if let Ok(waker) = worker_waker.lock()
-                                && let Some(waker) = waker.as_ref()
-                            {
-                                waker.wake();
-                            }
-                        }
-                        #[cfg(test)]
-                        Command::Flush(done) => {
-                            let _ = done.send(());
-                        }
+                while let Ok(line) = commands.recv() {
+                    let result =
+                        append_preformatted(&worker_path, &line).map_err(|error| error.to_string());
+                    let _ = result_sender.send(result);
+                    if let Ok(waker) = worker_waker.lock()
+                        && let Some(waker) = waker.as_ref()
+                    {
+                        waker.wake();
                     }
                 }
             });
@@ -267,7 +237,7 @@ impl ActionLog {
             Writer::Failed(error) => return Err(error.clone()),
         };
         let line = format!("{} {}\n", timestamp(), message.into());
-        match commands.try_send(Command::Line(line)) {
+        match commands.try_send(line) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => Err(t!("error-log-queue-full").to_string()),
             Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -279,19 +249,6 @@ impl ActionLog {
     /// Drains completed write outcomes since the last call, in write order.
     pub fn take_results(&self) -> Vec<Result<(), String>> {
         self.results.try_iter().collect()
-    }
-
-    /// Waits until all lines queued before this call have been written. Mostly useful for tests
-    /// and deterministic shutdown; dropping the writer also drains its queue.
-    #[cfg(test)]
-    pub fn flush(&self) {
-        let Writer::Running(commands) = &self.writer else {
-            return;
-        };
-        let (done_sender, done) = mpsc::channel();
-        if commands.send(Command::Flush(done_sender)).is_ok() {
-            let _ = done.recv();
-        }
     }
 }
 
