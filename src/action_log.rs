@@ -165,13 +165,6 @@ pub fn quote(value: &str) -> String {
     quoted
 }
 
-#[derive(Debug)]
-enum Command {
-    Line(String),
-    #[cfg(test)]
-    Flush(Sender<()>),
-}
-
 /// The background writer owned by [`ActionLog`]. A spawn failure is a terminal writer state
 /// instead of a separate option next to the command channel.
 enum Writer {
@@ -200,22 +193,14 @@ impl ActionLog {
         let spawned = thread::Builder::new()
             .name("auto-mouse-action-log".to_owned())
             .spawn(move || {
-                while let Ok(command) = commands.recv() {
-                    match command {
-                        Command::Line(line) => {
-                            let result = append_preformatted(&worker_path, &line)
-                                .map_err(|error| error.to_string());
-                            let _ = result_sender.send(result);
-                            if let Ok(waker) = worker_waker.lock()
-                                && let Some(waker) = waker.as_ref()
-                            {
-                                waker.wake();
-                            }
-                        }
-                        #[cfg(test)]
-                        Command::Flush(done) => {
-                            let _ = done.send(());
-                        }
+                while let Ok(line) = commands.recv() {
+                    let result =
+                        append_preformatted(&worker_path, &line).map_err(|error| error.to_string());
+                    let _ = result_sender.send(result);
+                    if let Ok(waker) = worker_waker.lock()
+                        && let Some(waker) = waker.as_ref()
+                    {
+                        waker.wake();
                     }
                 }
             });
