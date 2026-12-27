@@ -165,15 +165,10 @@ pub fn quote(value: &str) -> String {
     quoted
 }
 
-#[derive(Debug)]
-enum Command {
-    Line(String),
-}
-
 /// The background writer owned by [`ActionLog`]. A spawn failure is a terminal writer state
 /// instead of a separate option next to the command channel.
 enum Writer {
-    Running(mpsc::SyncSender<Command>),
+    Running(mpsc::SyncSender<String>),
     Failed(String),
 }
 
@@ -189,7 +184,7 @@ pub struct ActionLog {
 
 impl ActionLog {
     pub fn new(path: PathBuf) -> Self {
-        let (command_sender, commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        let (command_sender, commands) = mpsc::sync_channel::<String>(QUEUE_CAPACITY);
         let (result_sender, results) = mpsc::channel();
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let worker_path = path.clone();
@@ -198,8 +193,7 @@ impl ActionLog {
         let spawned = thread::Builder::new()
             .name("auto-mouse-action-log".to_owned())
             .spawn(move || {
-                while let Ok(command) = commands.recv() {
-                    let Command::Line(line) = command;
+                while let Ok(line) = commands.recv() {
                     let result =
                         append_preformatted(&worker_path, &line).map_err(|error| error.to_string());
                     let _ = result_sender.send(result);
@@ -243,7 +237,7 @@ impl ActionLog {
             Writer::Failed(error) => return Err(error.clone()),
         };
         let line = format!("{} {}\n", timestamp(), message.into());
-        match commands.try_send(Command::Line(line)) {
+        match commands.try_send(line) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => Err(t!("error-log-queue-full").to_string()),
             Err(mpsc::TrySendError::Disconnected(_)) => {
